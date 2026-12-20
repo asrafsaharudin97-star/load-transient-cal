@@ -1,0 +1,55 @@
+{
+  "simulate": false,
+  "operator_name": "Lab Engineer",
+  "jig_id": "LCT-STN-01",
+  "pause_before_z11": false,
+  "scu_address": "GPIB0::9::INSTR",
+  "dmm_address": "GPIB0::23::INSTR",
+  "dmm_model": "34401A",
+  "wire_mode": "4W",
+  "lcr_address": "GPIB0::17::INSTR",
+  "lcr_c11_freq_hz": 1000,
+  "lcr_l11_freq_hz": 10000,
+  "lcr_level_v": 1.0,
+  "ports": {
+    "r9": 400,
+    "r11": 401,
+    "z11": 402
+  },
+  "r11_switch": {
+    "engage_cmd": "",
+    "disengage_cmd": ""
+  },
+  "zener": {
+    "bias_mask": 128,
+    "invert_bits": false,
+    "sw10_on_cmd": "",
+    "sw10_off_cmd": ""
+  },
+  "relays": {
+    "c11": {
+      "1.5": "ROUT:OPEN (@208,209); ROUT:CLOS (@210)",
+      "3.0": "ROUT:OPEN (@208,210); ROUT:CLOS (@209)",
+      "4.5": "ROUT:OPEN (@209,210); ROUT:CLOS (@208)",
+      "OPEN": "ROUT:OPEN (@208,209,210)"
+    },
+    "l11": {
+      "56": "ROUT:OPEN (@201,202); ROUT:CLOS (@200)",
+      "100": "ROUT:OPEN (@200,202); ROUT:CLOS (@201)",
+      "220": "ROUT:OPEN (@200,201); ROUT:CLOS (@202)",
+      "OPEN": "ROUT:OPEN (@200,201,202)"
+    }
+  },
+  "settling_delay_ms": 100,
+  "lcr_settling_delay_ms": 150,
+  "limits": {
+    "pos0_max_ohm": 0.25,
+    "step_min_ohm": 0.15,
+    "zener_tol_pct": 10.0,
+    "cl_tol_pct": 10.0,
+    "verify_tol_pct": 2.0
+  },
+  "calibration_dir": "calibration",
+  "reports_dir": "Reports",
+  "logs_dir": "Logs"
+}
