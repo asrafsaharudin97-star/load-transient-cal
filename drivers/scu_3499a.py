@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 try:
     import pyvisa
@@ -70,19 +70,31 @@ class SCU3499A:
         if pyvisa is None:
             raise RuntimeError("pyvisa is not installed. Install pyvisa or enable SIMULATE mode.")
         self.close()
-        self._rm = pyvisa.ResourceManager()
-        self._inst = self._rm.open_resource(self.address)
-        self._inst.timeout = 5000
-        idn = self._inst.query("*IDN?").strip()
+        try:
+            self._rm = pyvisa.ResourceManager()
+            self._inst = self._rm.open_resource(self.address)
+            self._inst.timeout = 5000
+            idn = self._inst.query("*IDN?").strip()
+        except Exception:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
         self._log(f"3499A [{self.address}] CONNECTED -> {idn}")
         return idn
 
     def close(self) -> None:
-        if self._inst is not None:
-            try:
+        try:
+            if self._inst is not None:
                 self._inst.close()
+        finally:
+            self._inst = None
+            try:
+                if self._rm is not None:
+                    self._rm.close()
             finally:
-                self._inst = None
+                self._rm = None
 
     def write(self, cmd: str) -> None:
         if not cmd:
@@ -159,9 +171,10 @@ class SCU3499A:
         self._sim_state["l11"] = value_key
         self.write(cmd_map[value_key])
 
-    def safe_reset_all(self) -> None:
+    def safe_reset_all(self) -> List[str]:
         """Mandatory failsafe: turn ALL resistor, zener, C11, and L11 relays OFF."""
         self._log("SAFE RESET -> R9=255, R11=255, Z11=0, C11=OPEN, L11=OPEN")
+        failed: List[str] = []
         for desc, fn in (
             ("set_r9(255)", lambda: self.set_r9(255)),
             ("set_r11(255)", lambda: self.set_r11(255)),
@@ -175,3 +188,5 @@ class SCU3499A:
             except Exception as exc:
                 self._logger.error("SAFE RESET step %s failed: %s", desc, exc)
                 self._log(f"SAFE RESET WARNING ({desc}): {exc}")
+                failed.append(desc)
+        return failed

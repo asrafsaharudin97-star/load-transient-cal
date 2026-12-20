@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 from typing import Callable, Optional, Tuple
 
@@ -41,6 +42,18 @@ class LCRE4980A:
         if self.log_cb:
             self.log_cb(msg)
 
+    def _parse_numeric(self, raw: str, context: str) -> float:
+        text = str(raw).strip()
+        if text.upper() in {"OL", "+OL", "-OL"}:
+            raise RuntimeError(f"{context}: invalid overload reading {raw!r}")
+        try:
+            value = float(text)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"{context}: could not parse numeric reading {raw!r}: {exc}") from exc
+        if not math.isfinite(value):
+            raise RuntimeError(f"{context}: non-finite numeric reading {raw!r}")
+        return value
+
     def connect(self) -> str:
         if self.simulate:
             idn = "Keysight Technologies,E4980A,MY00000000,B.07.05 (SIM)"
@@ -49,21 +62,33 @@ class LCRE4980A:
         if pyvisa is None:
             raise RuntimeError("pyvisa is not installed. Install pyvisa or enable SIMULATE mode.")
         self.close()
-        self._rm = pyvisa.ResourceManager()
-        self._inst = self._rm.open_resource(self.address)
-        self._inst.timeout = 10000
-        idn = self._inst.query("*IDN?").strip()
+        try:
+            self._rm = pyvisa.ResourceManager()
+            self._inst = self._rm.open_resource(self.address)
+            self._inst.timeout = 10000
+            idn = self._inst.query("*IDN?").strip()
+        except Exception:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
         if "4980" not in idn.upper():
             self._log(f"WARNING: Unexpected LCR *IDN? response: {idn}")
         self._log(f"E4980A [{self.address}] CONNECTED -> {idn}")
         return idn
 
     def close(self) -> None:
-        if self._inst is not None:
-            try:
+        try:
+            if self._inst is not None:
                 self._inst.close()
+        finally:
+            self._inst = None
+            try:
+                if self._rm is not None:
+                    self._rm.close()
             finally:
-                self._inst = None
+                self._rm = None
 
     def write(self, cmd: str) -> None:
         self._log(f"TX E4980A: {cmd}")
@@ -116,8 +141,9 @@ class LCRE4980A:
         self.write(":TRIG:IMM")
         raw = self.query(":FETC?")
         parts = [p.strip() for p in raw.split(",")]
-        if len(parts) < 3:
-            raise RuntimeError(f"Malformed E4980A :FETC? response: {raw}")
-        primary_si = float(parts[0])
-        status = int(float(parts[2]))
+        if len(parts) != 3:
+            raise RuntimeError(f"Malformed E4980A :FETC? response (expected 3 fields, got {len(parts)}): {raw}")
+        primary_si = self._parse_numeric(parts[0], "E4980A :FETC? primary")
+        self._parse_numeric(parts[1], "E4980A :FETC? secondary")
+        status = int(self._parse_numeric(parts[2], "E4980A :FETC? status"))
         return round(primary_si * unit_scale, 4), status

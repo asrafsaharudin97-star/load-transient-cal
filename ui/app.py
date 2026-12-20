@@ -102,7 +102,10 @@ class LoadTransientCalApp(tk.Tk):
         self.l11_data: List[dict] = []
         self.verify_result: Optional[dict] = None
         self.cancel_event = threading.Event()
+        self._shutdown_event = threading.Event()
         self.worker_thread: Optional[threading.Thread] = None
+        self.pretest_thread: Optional[threading.Thread] = None
+        self.reset_thread: Optional[threading.Thread] = None
 
         # Monotonic elapsed-time controller state
         self._timer_start: Optional[float] = None
@@ -178,6 +181,12 @@ class LoadTransientCalApp(tk.Tk):
                 self.after(delay_ms, fn)
         except (tk.TclError, RuntimeError):
             pass
+
+    def _is_busy(self) -> bool:
+        return any(
+            t is not None and t.is_alive()
+            for t in (self.worker_thread, self.pretest_thread, self.reset_thread)
+        )
 
     def _rebuild_drivers(self) -> None:
         self._close_drivers()
@@ -383,11 +392,12 @@ class LoadTransientCalApp(tk.Tk):
 
         right = tk.Frame(inner, bg=BG_DARK)
         right.pack(side="right")
-        tk.Button(
+        self.btn_pretest_top = tk.Button(
             right, text="Pre-Test Check", command=self._test_idn, bg=BG_CARD, fg="#93c5fd",
             activebackground="#1f2633", activeforeground="#ffffff", relief="flat", padx=10, pady=4,
             font=("Segoe UI", 9), cursor="hand2"
-        ).pack(side="left", padx=(0, 6))
+        )
+        self.btn_pretest_top.pack(side="left", padx=(0, 6))
         tk.Button(
             right, text="Log", command=self._toggle_log, bg=BG_DARK, fg=TEXT_MUTED,
             activebackground="#1f2633", activeforeground="#ffffff", relief="flat", padx=10, pady=4,
@@ -449,7 +459,7 @@ class LoadTransientCalApp(tk.Tk):
             self._set_equip_status(key, "UNCHECKED")
 
     def _toggle_mode(self) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
+        if self._is_busy():
             messagebox.showwarning("Busy", "Stop the current operation before switching SIM/LIVE mode.")
             return
         new_sim = not bool(self.cfg.get("simulate", False))
@@ -515,7 +525,7 @@ class LoadTransientCalApp(tk.Tk):
             self.btn_stop_cal.configure(state="normal", bg=ROSE, fg="#ffffff")
             self.btn_run_verify.configure(state="disabled", bg="#1e3a5f", fg="#94a3b8")
             self.btn_stop_verify.configure(state="normal", bg=ROSE, fg="#ffffff")
-            for attr in ("btn_save_txt", "btn_export_cal_xlsx", "btn_export_verify_xlsx"):
+            for attr in ("btn_save_txt", "btn_export_cal_xlsx", "btn_export_verify_xlsx", "btn_save_config", "btn_pretest_top", "btn_test_idn"):
                 btn = getattr(self, attr, None)
                 if btn is not None:
                     btn.configure(state="disabled")
@@ -524,7 +534,7 @@ class LoadTransientCalApp(tk.Tk):
             self.btn_stop_cal.configure(state="disabled", bg=STOP_DISABLED_BG, fg=STOP_DISABLED_FG)
             self.btn_run_verify.configure(state="normal", bg=ACCENT, fg="#ffffff")
             self.btn_stop_verify.configure(state="disabled", bg=STOP_DISABLED_BG, fg=STOP_DISABLED_FG)
-            for attr in ("btn_save_txt", "btn_export_cal_xlsx", "btn_export_verify_xlsx"):
+            for attr in ("btn_save_txt", "btn_export_cal_xlsx", "btn_export_verify_xlsx", "btn_save_config", "btn_pretest_top", "btn_test_idn"):
                 btn = getattr(self, attr, None)
                 if btn is not None:
                     btn.configure(state="normal")
@@ -540,13 +550,35 @@ class LoadTransientCalApp(tk.Tk):
         self._append_log("Stop requested by operator...")
 
     def _safe_reset(self) -> None:
+        if self.reset_thread is not None and self.reset_thread.is_alive():
+            messagebox.showwarning("Busy", "Safe Reset is already in progress.")
+            return
         self.cancel_event.set()
         self._stop_elapsed_timer(record=True)
-        worker = self.worker_thread
+        threads = [
+            t for t in (self.worker_thread, self.pretest_thread)
+            if t is not None and t.is_alive()
+        ]
 
         def _do_reset() -> None:
-            if worker is not None and worker.is_alive():
-                worker.join(timeout=3.0)
+            for thread in threads:
+                thread.join(timeout=3.0)
+            still_busy = any(
+                t is not None and t.is_alive()
+                for t in (self.worker_thread, self.pretest_thread)
+            )
+            if still_busy:
+                self._log_async("Safe Reset skipped: background operation still active after timeout.")
+                self._safe_after(0, lambda: (
+                    self.lbl_cal_status.configure(text="RESET SKIPPED (BUSY)", fg=ROSE),
+                    self.lbl_v_status.configure(text="RESET SKIPPED (BUSY)", fg=ROSE),
+                    messagebox.showwarning(
+                        "Safe Reset Skipped",
+                        "A background operation is still active after timeout. "
+                        "Safe Reset was not sent to avoid concurrent PyVISA access.",
+                    ),
+                ))
+                return
             try:
                 self.scu.safe_reset_all()
             except Exception as exc:
@@ -556,12 +588,11 @@ class LoadTransientCalApp(tk.Tk):
                 self.lbl_v_status.configure(text="SAFE RESET", fg=ROSE),
             ))
 
-        if worker is not None and worker.is_alive():
+        if threads:
             self.lbl_cal_status.configure(text="STOPPING...", fg=ROSE)
             self.lbl_v_status.configure(text="STOPPING...", fg=ROSE)
-            threading.Thread(target=_do_reset, daemon=True).start()
-        else:
-            _do_reset()
+        self.reset_thread = threading.Thread(target=_do_reset, daemon=True)
+        self.reset_thread.start()
 
     # ---------------- PAGES ----------------
     def _build_pages(self) -> None:
@@ -669,7 +700,7 @@ class LoadTransientCalApp(tk.Tk):
         self.cal_tree.pack(fill="x", expand=True)
 
     def _select_cal_mode(self, mode: str) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
+        if self._is_busy():
             return
         self.cal_mode.set(mode)
         for k, b in self.cal_seg_btns.items():
@@ -770,17 +801,22 @@ class LoadTransientCalApp(tk.Tk):
         self.cal_canvas.draw_idle()
 
     def _on_run_cal(self) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
+        if self._is_busy():
             messagebox.showwarning("Busy", "A test is already running. Click Stop first.")
             return
 
         mode = self.cal_mode.get()
         is_lcr = mode in ("LCR All", "C11", "L11")
         is_live = not bool(self.cfg.get("simulate", False))
+        need_lcr_pre_reset = is_lcr and is_live
+        need_2w_null = (
+            self.cfg.get("wire_mode") == "2W"
+            and self.cfg.get("dmm_model") == "34401A"
+            and mode in ("DMM All", "R9", "R11")
+        )
 
         # Pre-LCR Safety Gate (protect E4980A front-end from DC bias)
-        if is_lcr and is_live:
-            self.scu.safe_reset_all()
+        if need_lcr_pre_reset:
             ok = messagebox.askokcancel(
                 "Pre-LCR Safety Gate (E4980A)",
                 "E4980A SAFETY CHECK:\n"
@@ -791,10 +827,9 @@ class LoadTransientCalApp(tk.Tk):
             if not ok:
                 return
 
-        if self.cfg.get("wire_mode") == "2W" and self.cfg.get("dmm_model") == "34401A" and mode in ("DMM All", "R9", "R11"):
+        if need_2w_null:
             if not messagebox.askokcancel("2W Probe Null", "Short the DMM probes for 2-Wire Null, then click OK."):
                 return
-            self.dmm.perform_2w_null()
 
         if mode == "Z11" and self.cfg.get("pause_before_z11", False) and is_live:
             if not messagebox.askokcancel("Zener Bias Check", "Ensure Zener Bias is turned ON for Z11, then click OK."):
@@ -828,7 +863,16 @@ class LoadTransientCalApp(tk.Tk):
                     done_ev.set()
 
             self._safe_after(0, _ask)
-            done_ev.wait()
+            deadline = time.monotonic() + 300.0
+            while not done_ev.wait(timeout=0.1):
+                if (
+                    self.cancel_event.is_set()
+                    or self._shutdown_event.is_set()
+                    or time.monotonic() >= deadline
+                ):
+                    return False
+            if self.cancel_event.is_set() or self._shutdown_event.is_set():
+                return False
             return decision["ok"]
 
         def _worker() -> None:
@@ -841,6 +885,15 @@ class LoadTransientCalApp(tk.Tk):
                         messagebox.showerror("Pre-Test Equipment Check Failed", m),
                     ))
                     return
+
+                if need_lcr_pre_reset:
+                    failed = self.scu.safe_reset_all()
+                    if failed:
+                        raise RuntimeError(
+                            "Pre-LCR safe reset failed: " + ", ".join(failed)
+                        )
+                if need_2w_null:
+                    self.dmm.perform_2w_null()
 
                 self._safe_after(0, lambda: self.lbl_cal_status.configure(text="RUNNING...", fg=AMBER))
                 cdir = self._resolve_dir("calibration_dir", "calibration")
@@ -1108,7 +1161,7 @@ class LoadTransientCalApp(tk.Tk):
         self.v_canvas.draw_idle()
 
     def _select_verify_target(self, target: str) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
+        if self._is_busy():
             return
         self.verify_target.set(target)
         for k, b in self.v_seg_btns.items():
@@ -1116,7 +1169,7 @@ class LoadTransientCalApp(tk.Tk):
         self.lbl_v_title.configure(text=f"Verify {target} against {target}.txt")
 
     def _on_run_verify(self) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
+        if self._is_busy():
             messagebox.showwarning("Busy", "A test is already running. Click Stop first.")
             return
         t = self.verify_target.get()
@@ -1134,6 +1187,16 @@ class LoadTransientCalApp(tk.Tk):
             messagebox.showwarning("Missing Reference", f"Reference file {ref_file} not found. Run Calibrate {t} first.")
             return
 
+        wire_mode = self.cfg.get("wire_mode", "4W")
+        need_2w_null = (
+            wire_mode == "2W"
+            and self.cfg.get("dmm_model") == "34401A"
+            and t in ("R9", "R11", "DMM All")
+        )
+        if need_2w_null:
+            if not messagebox.askokcancel("2W Probe Null", "Short the DMM probes for 2-Wire Null, then click OK."):
+                return
+
         self.cancel_event.clear()
         self._set_run_controls(running=True)
         self.lbl_v_status.configure(text="PRE-TEST CHECK...", fg=AMBER)
@@ -1150,10 +1213,13 @@ class LoadTransientCalApp(tk.Tk):
                     ))
                     return
 
+                if need_2w_null:
+                    self.dmm.perform_2w_null()
+
                 self._safe_after(0, lambda: self.lbl_v_status.configure(text="RUNNING...", fg=AMBER))
                 res = run_verification(
                     self.scu, self.dmm, target=t, ref_rows=ref_rows,
-                    wire_mode=self.cfg.get("wire_mode", "4W"),
+                    wire_mode=wire_mode,
                     settling_delay_ms=int(self.cfg.get("settling_delay_ms", 100)),
                     tol_pct=float(self.cfg.get("limits", {}).get("verify_tol_pct", 2.0)),
                     cancel_event=self.cancel_event,
@@ -1339,39 +1405,82 @@ class LoadTransientCalApp(tk.Tk):
         btn_row.pack(fill="x")
         self.btn_test_idn = tk.Button(btn_row, text="Test *IDN? (All 3 Instruments)", command=self._test_idn, bg=BG_INPUT, fg=TEXT_MAIN, relief="flat", padx=14, pady=6, cursor="hand2")
         self.btn_test_idn.pack(side="left")
-        tk.Button(btn_row, text="Save config.json", command=self._save_settings, bg=ACCENT, fg="#ffffff", relief="flat", padx=16, pady=6, font=("Segoe UI", 9, "bold"), cursor="hand2").pack(side="right")
+        self.btn_save_config = tk.Button(btn_row, text="Save config.json", command=self._save_settings, bg=ACCENT, fg="#ffffff", relief="flat", padx=16, pady=6, font=("Segoe UI", 9, "bold"), cursor="hand2")
+        self.btn_save_config.pack(side="right")
 
     def _test_idn(self) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
+        if self._is_busy():
             messagebox.showwarning("Busy", "A calibration or verification run is currently active.")
             return
-        if hasattr(self, "btn_test_idn"):
-            self.btn_test_idn.configure(state="disabled")
+        for attr in ("btn_pretest_top", "btn_test_idn"):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.configure(state="disabled")
 
         def _worker() -> None:
-            ok, msg = self._pretest_equipment_check(needs_dmm=True, needs_lcr=True)
+            ok = False
+            msg = ""
+            try:
+                ok, msg = self._pretest_equipment_check(needs_dmm=True, needs_lcr=True)
+            except Exception as exc:
+                msg = f"Pre-Test Check error: {exc}"
+            finally:
+                def _done() -> None:
+                    for attr in ("btn_pretest_top", "btn_test_idn"):
+                        btn = getattr(self, attr, None)
+                        if btn is not None:
+                            btn.configure(state="normal")
+                    if ok:
+                        self._play_completion_sound(passed=True)
+                        messagebox.showinfo("Pre-Test Equipment Check OK", msg.replace(" | ", "\n"))
+                    else:
+                        self._play_completion_sound(passed=False)
+                        messagebox.showerror("Pre-Test Equipment Check Failed", msg)
 
-            def _done() -> None:
-                if hasattr(self, "btn_test_idn"):
-                    self.btn_test_idn.configure(state="normal")
-                if ok:
-                    self._play_completion_sound(passed=True)
-                    messagebox.showinfo("Pre-Test Equipment Check OK", msg.replace(" | ", "\n"))
-                else:
-                    self._play_completion_sound(passed=False)
-                    messagebox.showerror("Pre-Test Equipment Check Failed", msg)
+                self._safe_after(0, _done)
 
-            self._safe_after(0, _done)
-
-        threading.Thread(target=_worker, daemon=True).start()
+        thread = threading.Thread(target=_worker, daemon=True)
+        self.pretest_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            for attr in ("btn_pretest_top", "btn_test_idn"):
+                btn = getattr(self, attr, None)
+                if btn is not None:
+                    btn.configure(state="normal")
+            raise
 
     def _save_settings(self) -> None:
+        if self._is_busy():
+            messagebox.showwarning("Busy", "Stop the current operation before saving settings.")
+            return
+        try:
+            c11_freq = float(self.cfg_vars["lcr_c11_freq_hz"].get())
+            l11_freq = float(self.cfg_vars["lcr_l11_freq_hz"].get())
+        except (ValueError, TypeError) as exc:
+            messagebox.showerror("Invalid Settings", f"Enter valid numeric LCR frequencies.\n\n{exc}")
+            return
+
+        new_cfg = dict(self.cfg)
         for k in ("operator_name", "jig_id", "scu_address", "dmm_address", "dmm_model", "wire_mode", "lcr_address", "calibration_dir"):
-            self.cfg[k] = self.cfg_vars[k].get().strip()
-        self.cfg["lcr_c11_freq_hz"] = float(self.cfg_vars["lcr_c11_freq_hz"].get())
-        self.cfg["lcr_l11_freq_hz"] = float(self.cfg_vars["lcr_l11_freq_hz"].get())
-        self.cfg["pause_before_z11"] = bool(self.pause_z11_var.get())
-        self.config_path.write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            new_cfg[k] = self.cfg_vars[k].get().strip()
+        new_cfg["lcr_c11_freq_hz"] = c11_freq
+        new_cfg["lcr_l11_freq_hz"] = l11_freq
+        new_cfg["pause_before_z11"] = bool(self.pause_z11_var.get())
+
+        tmp_path = self.config_path.with_name(self.config_path.name + ".tmp")
+        try:
+            tmp_path.write_text(json.dumps(new_cfg, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.config_path)
+        except Exception as exc:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            messagebox.showerror("Save Failed", f"Could not save config.json:\n\n{exc}")
+            return
+
+        self.cfg = new_cfg
         self._rebuild_drivers()
         self._reset_equip_indicators()
         self._refresh_cal_view()
@@ -1411,13 +1520,25 @@ class LoadTransientCalApp(tk.Tk):
             self.log_frame.pack_forget()
 
     def _on_close(self) -> None:
+        self._shutdown_event.set()
         self.cancel_event.set()
         self._stop_elapsed_timer(record=False)
-        if self.worker_thread is not None and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=2.0)
-        try:
-            self.scu.safe_reset_all()
-        except Exception:
-            pass
-        self._close_drivers()
+        for thread in (self.worker_thread, self.pretest_thread, self.reset_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=3.0)
+        if self._is_busy():
+            self._append_log("Close skipped safe reset/driver teardown: background operation still active.")
+            self.destroy()
+            return
+
+        def _teardown() -> None:
+            try:
+                self.scu.safe_reset_all()
+            except Exception:
+                pass
+            self._close_drivers()
+
+        teardown_thread = threading.Thread(target=_teardown, daemon=False)
+        teardown_thread.start()
+        teardown_thread.join()
         self.destroy()

@@ -18,6 +18,13 @@ NOMINAL_Z11 = {6: 8.2, 5: 7.5, 4: 6.2, 3: 5.1, 2: 4.7, 1: 4.1}
 NOMINAL_C11 = [("1.5", 1.5), ("3.0", 3.0), ("4.5", 4.5)]
 NOMINAL_L11 = [("56", 56.0), ("100", 100.0), ("220", 220.0)]
 BIT_WEIGHTS_OHM = [(0, 1, 0.5), (1, 2, 1.0), (2, 4, 2.0), (3, 8, 4.0), (4, 16, 8.0), (5, 32, 16.0)]
+EXPECTED_REF_COUNTS = {"R9": 64, "R11": 64, "Z11": 6, "C11": 3, "L11": 3}
+
+
+def _require_safe_reset(scu: SCU3499A, context: str) -> None:
+    failed = scu.safe_reset_all()
+    if failed:
+        raise RuntimeError(f"Safe reset failed before {context}: {', '.join(failed)}")
 
 
 def evaluate_resistor_sweep(
@@ -162,7 +169,7 @@ def run_resistor_calibration(
     setter = scu.set_r9 if bank == "R9" else scu.set_r11
 
     try:
-        scu.safe_reset_all()
+        _require_safe_reset(scu, f"{bank} calibration sweep")
         if bank == "R11":
             scu.engage_r11_switch()
         if not (wire_mode == "2W" and getattr(dmm, "_null_active", False)):
@@ -212,7 +219,7 @@ def run_zener_calibration(
     retry_delay = 0.005 if scu.simulate else 0.15
 
     try:
-        scu.safe_reset_all()
+        _require_safe_reset(scu, "Z11 calibration sweep")
         dmm.configure_dc_voltage()
         stages = [6, 5, 4, 3, 2, 1]
         for step_idx, z_num in enumerate(stages, start=1):
@@ -257,7 +264,7 @@ def run_c11_calibration(
     retry_delay = 0.01 if scu.simulate else 0.15
 
     try:
-        scu.safe_reset_all()
+        _require_safe_reset(scu, "C11 calibration sweep")
         lcr.configure_capacitance()
         for slot, (key, nom) in enumerate(NOMINAL_C11, start=1):
             if cancel_event and cancel_event.is_set():
@@ -296,7 +303,7 @@ def run_l11_calibration(
     retry_delay = 0.01 if scu.simulate else 0.15
 
     try:
-        scu.safe_reset_all()
+        _require_safe_reset(scu, "L11 calibration sweep")
         lcr.configure_inductance()
         for slot, (key, nom) in enumerate(NOMINAL_L11, start=1):
             if cancel_event and cancel_event.is_set():
@@ -449,23 +456,43 @@ def run_verification(
     progress_cb: Optional[Callable[[int, int, dict], None]] = None,
 ) -> dict:
     """Verify R9, R11, or Z11 against stored reference file."""
+    if target not in EXPECTED_REF_COUNTS:
+        raise ValueError(f"Unsupported verification target: {target}")
+    expected_ref_count = EXPECTED_REF_COUNTS[target]
+    if len(ref_rows) != expected_ref_count:
+        return {
+            "target": target,
+            "tol_pct": tol_pct,
+            "max_err_pct": 0.0,
+            "fail_count": 0,
+            "cancelled": bool(cancel_event and cancel_event.is_set()),
+            "status": "FAIL",
+            "rows": [],
+            "issues": [
+                f"Invalid reference for {target}: expected {expected_ref_count} rows, got {len(ref_rows)}"
+            ],
+        }
+
     rows: List[dict] = []
     delay_sec = 0.004 if scu.simulate else max(0.01, settling_delay_ms / 1000.0)
     max_err_pct = 0.0
     fail_count = 0
+    cancelled = bool(cancel_event and cancel_event.is_set())
 
     try:
-        scu.safe_reset_all()
+        _require_safe_reset(scu, f"{target} verification sweep")
         if target == "Z11":
             dmm.configure_dc_voltage()
         else:
             if target == "R11":
                 scu.engage_r11_switch()
-            dmm.configure_resistance(wire_mode)
+            if not (wire_mode == "2W" and getattr(dmm, "_null_active", False)):
+                dmm.configure_resistance(wire_mode)
 
         total = len(ref_rows)
         for idx, (pos, ref_val) in enumerate(ref_rows, start=1):
             if cancel_event and cancel_event.is_set():
+                cancelled = True
                 break
             if target == "R9":
                 scu.set_r9(pos)
@@ -504,11 +531,20 @@ def run_verification(
             except Exception as exc:
                 _logger.warning("Cleanup error in run_verification (%s): %s", desc, exc)
 
+    cancelled = cancelled or bool(cancel_event and cancel_event.is_set())
+    complete = len(rows) == len(ref_rows)
+    issues: List[str] = []
+    if cancelled:
+        issues.append("Cancelled by operator")
+    if not complete:
+        issues.append(f"Incomplete verification: measured {len(rows)}/{len(ref_rows)} rows")
     return {
         "target": target,
         "tol_pct": tol_pct,
         "max_err_pct": round(max_err_pct, 3),
         "fail_count": fail_count,
-        "status": "PASS" if fail_count == 0 and rows else "FAIL",
+        "cancelled": cancelled,
+        "status": "PASS" if (not cancelled and fail_count == 0 and rows and complete) else "FAIL",
         "rows": rows,
+        "issues": issues,
     }
