@@ -2,10 +2,10 @@
 
 
 a = Analysis(
-    ['C:/Users/DKPC86/Documents/Automation/load-transient-cal/main.py'],
+    ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('C:/Users/DKPC86/Documents/Automation/load-transient-cal/asset', 'asset')],
+    datas=[('asset', 'asset')],
     hiddenimports=['matplotlib.backends.backend_tkagg', 'openpyxl', 'pyvisa'],
     hookspath=[],
     hooksconfig={},
@@ -32,7 +32,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['C:/Users/DKPC86/Documents/Automation/load-transient-cal/asset/transient.ico'],
+    icon=['asset/transient.ico'],
 )
 coll = COLLECT(
     exe,

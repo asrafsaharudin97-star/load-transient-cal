@@ -1,3 +1,7 @@
 /build
 /dist
 /Reports
+__pycache__/
+*.pyc
+Logs/
+calibration/Backup/

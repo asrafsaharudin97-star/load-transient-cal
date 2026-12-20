@@ -62,6 +62,10 @@ def generate_excel_report(
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_path = output_dir / f"LoadTransient_CalReport_{stamp}.xlsx"
+    counter = 2
+    while out_path.exists():
+        out_path = output_dir / f"LoadTransient_CalReport_{stamp}_{counter}.xlsx"
+        counter += 1
 
     wb = Workbook()
     ws_sum = wb.active
@@ -72,7 +76,7 @@ def generate_excel_report(
     meta = [
         ("Generated At", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         ("Operator / Jig ID", f"{config.get('operator_name', '-')}  |  {config.get('jig_id', '-')}"),
-        ("Execution Mode", "SIMULATE" if config.get("simulate", True) else "LIVE BENCH"),
+        ("Execution Mode", "SIMULATE" if config.get("simulate", False) else "LIVE BENCH"),
         ("3499A SCU", config.get("scu_address", "GPIB0::9::INSTR")),
         ("DMM", f"{config.get('dmm_address', '')} ({config.get('dmm_model', '34401A')} · {config.get('wire_mode', '4W')})"),
         ("E4980A LCR Meter", f"{config.get('lcr_address', 'GPIB0::17::INSTR')} (C11={config.get('lcr_c11_freq_hz', 1000)}Hz, L11={config.get('lcr_l11_freq_hz', 10000)}Hz)"),
@@ -189,8 +193,8 @@ def generate_excel_report(
             ws_sum.cell(row=sum_row, column=3, value=", ".join(f"{r['measured']}uH" for r in ev_l["rows"]))
             _style_status(ws_sum.cell(row=sum_row, column=4, value=ev_l["status"]), ev_l["status"])
 
-            hdr_row = ws_cl.max_row + 1
             ws_cl.append(["L11 Slot", "Nominal (uH)", "Measured (uH)", "Err %", "E4980A Status", "Check"])
+            hdr_row = ws_cl.max_row
             _style_headers(ws_cl, hdr_row, 6)
             for r in ev_l["rows"]:
                 ws_cl.append([r["slot"], r["nominal"], r["measured"], r["err_pct"], r["lcr_status"], r["status"]])

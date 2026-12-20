@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -47,6 +48,9 @@ from drivers.dmm import DMMDriver
 from drivers.lcr_e4980a import LCRE4980A
 from drivers.scu_3499a import SCU3499A
 from reporting.excel_report import generate_excel_report
+
+_logger = logging.getLogger(__name__)
+MAX_LOG_LINES = 2000
 
 BG_DARK = "#0c0f14"
 BG_CARD = "#131720"
@@ -162,9 +166,17 @@ class LoadTransientCalApp(tk.Tk):
             pass
 
     def _load_config(self) -> dict:
-        if self.config_path.exists():
-            return json.loads(self.config_path.read_text(encoding="utf-8"))
-        return {"simulate": False}
+        default_cfg = {"simulate": False}
+        try:
+            if not self.config_path.exists():
+                return default_cfg
+            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise json.JSONDecodeError("config root must be a JSON object", "", 0)
+            return data
+        except (OSError, json.JSONDecodeError) as exc:
+            _logger.warning("Failed to load config %s (%s); falling back to defaults.", self.config_path, exc)
+            return default_cfg
 
     def _close_drivers(self) -> None:
         for attr in ("scu", "dmm", "lcr"):
@@ -234,6 +246,9 @@ class LoadTransientCalApp(tk.Tk):
         line = f"[{now.strftime('%H:%M:%S')}] {msg}"
         self.log_text.configure(state="normal")
         self.log_text.insert("end", line + "\n")
+        line_count = int(self.log_text.index("end-1c").split(".")[0])
+        if line_count > MAX_LOG_LINES:
+            self.log_text.delete("1.0", f"{line_count - MAX_LOG_LINES + 1}.0")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
         try:
@@ -435,6 +450,15 @@ class LoadTransientCalApp(tk.Tk):
             status_lbl.pack(side="left")
             self._equip_indicators[key] = (dot, name_lbl, status_lbl)
 
+    def _set_status_error(self, *label_attrs: str) -> None:
+        for attr in label_attrs:
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                try:
+                    lbl.configure(text="ERROR", fg=ROSE)
+                except tk.TclError:
+                    pass
+
     def _set_equip_status(self, key: str, state: str) -> None:
         entry = self._equip_indicators.get(key)
         if not entry:
@@ -525,7 +549,7 @@ class LoadTransientCalApp(tk.Tk):
             self.btn_stop_cal.configure(state="normal", bg=ROSE, fg="#ffffff")
             self.btn_run_verify.configure(state="disabled", bg="#1e3a5f", fg="#94a3b8")
             self.btn_stop_verify.configure(state="normal", bg=ROSE, fg="#ffffff")
-            for attr in ("btn_save_txt", "btn_export_cal_xlsx", "btn_export_verify_xlsx", "btn_save_config", "btn_pretest_top", "btn_test_idn"):
+            for attr in ("btn_save_txt", "btn_export_cal_xlsx", "btn_export_verify_xlsx", "btn_dump_verify", "btn_save_config", "btn_pretest_top", "btn_test_idn"):
                 btn = getattr(self, attr, None)
                 if btn is not None:
                     btn.configure(state="disabled")
@@ -534,7 +558,7 @@ class LoadTransientCalApp(tk.Tk):
             self.btn_stop_cal.configure(state="disabled", bg=STOP_DISABLED_BG, fg=STOP_DISABLED_FG)
             self.btn_run_verify.configure(state="normal", bg=ACCENT, fg="#ffffff")
             self.btn_stop_verify.configure(state="disabled", bg=STOP_DISABLED_BG, fg=STOP_DISABLED_FG)
-            for attr in ("btn_save_txt", "btn_export_cal_xlsx", "btn_export_verify_xlsx", "btn_save_config", "btn_pretest_top", "btn_test_idn"):
+            for attr in ("btn_save_txt", "btn_export_cal_xlsx", "btn_export_verify_xlsx", "btn_dump_verify", "btn_save_config", "btn_pretest_top", "btn_test_idn"):
                 btn = getattr(self, attr, None)
                 if btn is not None:
                     btn.configure(state="normal")
@@ -994,7 +1018,10 @@ class LoadTransientCalApp(tk.Tk):
             except Exception as exc:
                 self._log_async(f"Calibration error: {exc}")
                 self._play_completion_sound(passed=False)
-                self._safe_after(0, lambda e=exc: messagebox.showerror("Error", str(e)))
+                self._safe_after(0, lambda e=exc: (
+                    self._set_status_error("lbl_cal_status"),
+                    messagebox.showerror("Error", str(e)),
+                ))
             finally:
                 self._safe_after(0, self._finish_cal_ui)
 
@@ -1007,18 +1034,25 @@ class LoadTransientCalApp(tk.Tk):
             self._play_completion_sound(passed=False)
             return
         if res["all_passed"]:
-            if group == "DMM All":
-                write_resistor_cal(cdir / "R9.txt", self.r9_data)
-                write_resistor_cal(cdir / "R11.txt", self.r11_data)
-                write_zener_cal(cdir / "Z11.txt", self.z11_data)
-            else:
-                write_c11(cdir / "C11.txt", [r["measured"] for r in self.c11_data])
-                write_l11(cdir / "L11.txt", [int(round(r["measured"])) for r in self.l11_data])
-            xlsx = generate_excel_report(
-                output_dir=rdir, config=self.cfg, r9_values=self.r9_data or None, r11_values=self.r11_data or None,
-                z11_rows=self.z11_data or None, c11_rows=self.c11_data or None, l11_rows=self.l11_data or None,
-                verify_result=self.verify_result,
-            )
+            try:
+                if group == "DMM All":
+                    write_resistor_cal(cdir / "R9.txt", self.r9_data)
+                    write_resistor_cal(cdir / "R11.txt", self.r11_data)
+                    write_zener_cal(cdir / "Z11.txt", self.z11_data)
+                else:
+                    write_c11(cdir / "C11.txt", [r["measured"] for r in self.c11_data])
+                    write_l11(cdir / "L11.txt", [int(round(r["measured"])) for r in self.l11_data])
+                xlsx = generate_excel_report(
+                    output_dir=rdir, config=self.cfg, r9_values=self.r9_data or None, r11_values=self.r11_data or None,
+                    z11_rows=self.z11_data or None, c11_rows=self.c11_data or None, l11_rows=self.l11_data or None,
+                    verify_result=self.verify_result,
+                )
+            except Exception as exc:
+                self._append_log(f"{group} save/export error: {exc}")
+                self._set_status_error("lbl_cal_status")
+                self._play_completion_sound(passed=False)
+                messagebox.showerror("Save/Export Failed", f"{group} passed, but saving files failed:\n\n{exc}")
+                return
             self.lbl_cal_status.configure(text="ALL PASS · AUTO-SAVED", fg=GREEN)
             self._append_log(f"{group} ALL PASS -> Auto-saved .txt & Excel: {xlsx.name}")
             self._play_completion_sound(passed=True)
@@ -1036,7 +1070,15 @@ class LoadTransientCalApp(tk.Tk):
 
     def _handle_single_outcome(self, bank: str, passed: bool, issues: List[str], cdir: Path) -> None:
         if passed:
-            self._write_single_txt(bank, cdir)
+            try:
+                if not self._write_single_txt(bank, cdir):
+                    raise RuntimeError(f"No in-memory data available to save {bank}.txt.")
+            except Exception as exc:
+                self._append_log(f"{bank} save error: {exc}")
+                self._set_status_error("lbl_cal_status")
+                self._play_completion_sound(passed=False)
+                messagebox.showerror("Save Failed", f"Could not save {bank}.txt:\n\n{exc}")
+                return
             self.lbl_cal_status.configure(text=f"{bank} PASS · AUTO-SAVED", fg=GREEN)
             self._append_log(f"{bank} PASS -> Auto-saved {bank}.txt")
             self._play_completion_sound(passed=True)
@@ -1046,7 +1088,7 @@ class LoadTransientCalApp(tk.Tk):
             self._play_completion_sound(passed=False)
             messagebox.showwarning(f"{bank} — Review Required", f"{bank}.txt was NOT overwritten:\n\n{msg}")
 
-    def _write_single_txt(self, bank: str, cdir: Path) -> None:
+    def _write_single_txt(self, bank: str, cdir: Path) -> bool:
         if bank == "R9" and self.r9_data:
             write_resistor_cal(cdir / "R9.txt", self.r9_data)
         elif bank == "R11" and self.r11_data:
@@ -1057,21 +1099,54 @@ class LoadTransientCalApp(tk.Tk):
             write_c11(cdir / "C11.txt", [r["measured"] for r in self.c11_data])
         elif bank == "L11" and self.l11_data:
             write_l11(cdir / "L11.txt", [int(round(r["measured"])) for r in self.l11_data])
+        else:
+            return False
+        return True
 
     def _force_save_txt(self) -> None:
         mode = self.cal_mode.get()
         cdir = self._resolve_dir("calibration_dir", "calibration")
         if mode == "DMM All":
-            for b in ("R9", "R11", "Z11"):
-                self._write_single_txt(b, cdir)
-            messagebox.showinfo("Saved", f"R9.txt, R11.txt, Z11.txt saved (with auto-backup) to:\n{cdir}")
+            banks = ("R9", "R11", "Z11")
         elif mode == "LCR All":
-            for b in ("C11", "L11"):
-                self._write_single_txt(b, cdir)
-            messagebox.showinfo("Saved", f"C11.txt & L11.txt saved (with auto-backup) to:\n{cdir}")
+            banks = ("C11", "L11")
         else:
-            self._write_single_txt(mode, cdir)
-            messagebox.showinfo("Saved", f"{mode}.txt saved (with auto-backup) to:\n{cdir}")
+            banks = (mode,)
+
+        written: List[str] = []
+        skipped: List[str] = []
+        for bank in banks:
+            try:
+                if self._write_single_txt(bank, cdir):
+                    written.append(f"{bank}.txt")
+                else:
+                    skipped.append(f"{bank}.txt")
+            except Exception as exc:
+                self._append_log(f"{mode} save error for {bank}: {exc}")
+                self._set_status_error("lbl_cal_status")
+                self._play_completion_sound(passed=False)
+                already = f"\n\nAlready saved: {', '.join(written)}" if written else ""
+                messagebox.showerror("Save Failed", f"Could not save {bank}.txt:\n\n{exc}{already}")
+                return
+
+        if not written:
+            self._append_log(f"Save .txt skipped: no in-memory data for {', '.join(skipped)}.")
+            self._set_status_error("lbl_cal_status")
+            messagebox.showwarning("Nothing Saved", "No in-memory data available to save:\n" + "\n".join(skipped))
+            return
+
+        saved_txt = ", ".join(written)
+        if skipped:
+            self._append_log(f"Saved {saved_txt}; skipped empty banks: {', '.join(skipped)}")
+            self.lbl_cal_status.configure(text="SAVED (PARTIAL)", fg=AMBER)
+            messagebox.showwarning(
+                "Partially Saved",
+                f"Saved (with auto-backup) to:\n{cdir}\n\nWritten: {saved_txt}\nSkipped (empty): {', '.join(skipped)}",
+            )
+            return
+
+        self._append_log(f"Saved {saved_txt} to {cdir}")
+        messagebox.showinfo("Saved", f"{saved_txt} saved (with auto-backup) to:\n{cdir}")
 
     def _finish_cal_ui(self) -> None:
         self._stop_elapsed_timer(record=True)
@@ -1079,16 +1154,23 @@ class LoadTransientCalApp(tk.Tk):
         self._refresh_cal_view()
 
     def _export_excel(self) -> None:
-        out = generate_excel_report(
-            output_dir=self._resolve_dir("reports_dir", "Reports"),
-            config=self.cfg,
-            r9_values=self.r9_data or None,
-            r11_values=self.r11_data or None,
-            z11_rows=self.z11_data or None,
-            c11_rows=self.c11_data or None,
-            l11_rows=self.l11_data or None,
-            verify_result=self.verify_result,
-        )
+        try:
+            out = generate_excel_report(
+                output_dir=self._resolve_dir("reports_dir", "Reports"),
+                config=self.cfg,
+                r9_values=self.r9_data or None,
+                r11_values=self.r11_data or None,
+                z11_rows=self.z11_data or None,
+                c11_rows=self.c11_data or None,
+                l11_rows=self.l11_data or None,
+                verify_result=self.verify_result,
+            )
+        except Exception as exc:
+            self._append_log(f"Excel report export error: {exc}")
+            self._set_status_error("lbl_cal_status", "lbl_v_status")
+            self._play_completion_sound(passed=False)
+            messagebox.showerror("Export Failed", f"Could not export Excel report:\n\n{exc}")
+            return
         self._append_log(f"Excel report exported -> {out}")
         messagebox.showinfo("Excel Report", f"Excel report (with charts) saved:\n{out}")
 
@@ -1125,7 +1207,10 @@ class LoadTransientCalApp(tk.Tk):
             relief="flat", padx=14, pady=5, font=("Segoe UI", 9, "bold"), cursor="hand2"
         )
         self.btn_stop_verify.pack(side="left", padx=4)
-        tk.Button(act, text="Dump .txt", command=self._save_verify_dump, bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2").pack(side="left", padx=4)
+        self.btn_dump_verify = tk.Button(
+            act, text="Dump .txt", command=self._save_verify_dump, bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
+        )
+        self.btn_dump_verify.pack(side="left", padx=4)
         self.btn_export_verify_xlsx = tk.Button(
             act, text="Export .xlsx", command=self._export_excel, bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
         )
@@ -1175,16 +1260,25 @@ class LoadTransientCalApp(tk.Tk):
         t = self.verify_target.get()
         cdir = self._resolve_dir("calibration_dir", "calibration")
         ref_file = cdir / f"{t}.txt"
-        if ref_file.exists():
-            ref_rows = read_zener_cal(ref_file) if t == "Z11" else read_resistor_cal(ref_file)
-        elif t == "R9" and self.r9_data:
-            ref_rows = list(enumerate(self.r9_data))
-        elif t == "R11" and self.r11_data:
-            ref_rows = list(enumerate(self.r11_data))
-        elif t == "Z11" and self.z11_data:
-            ref_rows = list(self.z11_data)
-        else:
-            messagebox.showwarning("Missing Reference", f"Reference file {ref_file} not found. Run Calibrate {t} first.")
+        try:
+            if ref_file.exists():
+                ref_rows = read_zener_cal(ref_file) if t == "Z11" else read_resistor_cal(ref_file)
+            elif t == "R9" and self.r9_data:
+                ref_rows = list(enumerate(self.r9_data))
+            elif t == "R11" and self.r11_data:
+                ref_rows = list(enumerate(self.r11_data))
+            elif t == "Z11" and self.z11_data:
+                ref_rows = list(self.z11_data)
+            else:
+                messagebox.showwarning("Missing Reference", f"Reference file {ref_file} not found. Run Calibrate {t} first.")
+                return
+        except Exception as exc:
+            self._append_log(f"Verify reference load error: {exc}")
+            self._set_status_error("lbl_v_status")
+            messagebox.showerror(
+                "Reference File Error",
+                f"Could not load reference file:\n{ref_file}\n\n{exc}",
+            )
             return
 
         wire_mode = self.cfg.get("wire_mode", "4W")
@@ -1234,7 +1328,10 @@ class LoadTransientCalApp(tk.Tk):
             except Exception as exc:
                 self._log_async(f"Verification error: {exc}")
                 self._play_completion_sound(passed=False)
-                self._safe_after(0, lambda e=exc: messagebox.showerror("Error", str(e)))
+                self._safe_after(0, lambda e=exc: (
+                    self._set_status_error("lbl_v_status"),
+                    messagebox.showerror("Error", str(e)),
+                ))
             finally:
                 self._safe_after(0, self._finish_verify_ui)
 
@@ -1271,7 +1368,14 @@ class LoadTransientCalApp(tk.Tk):
             return
         t = self.verify_result["target"]
         out = self._resolve_dir("calibration_dir", "calibration") / f"{t} dump.txt"
-        write_verify_dump(out, self.verify_result["rows"])
+        try:
+            write_verify_dump(out, self.verify_result["rows"])
+        except Exception as exc:
+            self._append_log(f"Verification dump save error: {exc}")
+            self._set_status_error("lbl_v_status")
+            self._play_completion_sound(passed=False)
+            messagebox.showerror("Save Failed", f"Could not save verification dump:\n{out}\n\n{exc}")
+            return
         self._append_log(f"Saved verification dump -> {out}")
         messagebox.showinfo("Saved", f"Verification dump saved:\n{out}")
 
@@ -1326,23 +1430,29 @@ class LoadTransientCalApp(tk.Tk):
             self.res_tree.delete(item)
         self._result_row_paths.clear()
 
-        entries: List[Tuple[float, str, Path]] = []
+        entries: List[Tuple[float, int, str, Path]] = []
         for label, key, default in [
             ("Reports", "reports_dir", "Reports"),
             ("Calibration", "calibration_dir", "calibration"),
             ("Logs", "logs_dir", "Logs"),
         ]:
             folder = self._resolve_dir(key, default)
-            if folder.exists():
+            try:
+                if not folder.exists():
+                    continue
                 for p in folder.iterdir():
-                    if p.is_file() and p.suffix.lower() in (".xlsx", ".txt", ".log"):
-                        try:
-                            entries.append((p.stat().st_mtime, label, p))
-                        except OSError:
-                            pass
+                    try:
+                        if p.is_file() and p.suffix.lower() in (".xlsx", ".txt", ".log"):
+                            st = p.stat()
+                            entries.append((st.st_mtime, st.st_size, label, p))
+                    except OSError:
+                        continue
+            except OSError as exc:
+                self._append_log(f"Results scan skipped {folder}: {exc}")
+                continue
 
-        for mtime, label, p in sorted(entries, key=lambda x: x[0], reverse=True)[:100]:
-            size_kb = f"{p.stat().st_size / 1024:.1f} KB"
+        for mtime, size, label, p in sorted(entries, key=lambda x: x[0], reverse=True)[:100]:
+            size_kb = f"{size / 1024:.1f} KB"
             mod_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
             iid = self.res_tree.insert("", "end", values=(label, p.name, size_kb, mod_str))
             self._result_row_paths[iid] = p
