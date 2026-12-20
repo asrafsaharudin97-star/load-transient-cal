@@ -307,6 +307,48 @@ class SimulationTests(unittest.TestCase):
                     self.assertIn(expected_line, str(ctx.exception))
 
 
+    def test_13_safe_reset_aborts_on_connection_failure(self) -> None:
+        scu = SCU3499A(
+            simulate=False,
+            ports=self.cfg["ports"],
+            r11_switch_cfg=self.cfg["r11_switch"],
+            zener_cfg=self.cfg["zener"],
+            relays_cfg=self.cfg["relays"],
+        )
+        connect_calls: list[str] = []
+
+        def _fail_connect() -> str:
+            connect_calls.append("connect")
+            raise RuntimeError("Simulated GPIB connection failure")
+
+        scu.connect = _fail_connect  # type: ignore[method-assign]
+        failed = scu.safe_reset_all()
+        self.assertEqual(connect_calls, ["connect"], "Only one reconnect attempt allowed")
+        self.assertEqual(len(failed), 6, f"Expected all reset steps reported failed: {failed}")
+
+    def test_14_non_finite_file_io_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with self.assertRaises(ValueError):
+                write_resistor_cal(base / "R9.txt", [0.1] * 63 + [float("nan")])
+            with self.assertRaises(ValueError):
+                write_zener_cal(
+                    base / "Z11.txt",
+                    [(6, 8.2), (5, 7.5), (4, 6.2), (3, 5.1), (2, 4.7), (1, float("inf"))],
+                )
+            with self.assertRaises(ValueError):
+                write_c11(base / "C11.txt", [1.5, 3.0, float("nan")])
+            with self.assertRaises(ValueError):
+                write_l11(base / "L11.txt", [56, 100, float("inf")])
+            self.assertFalse((base / "R9.txt").exists(), "Non-finite data must not create output files")
+
+    def test_15_unsupported_verification_target_rejected(self) -> None:
+        before = dict(self.scu._sim_state)
+        with self.assertRaises(ValueError):
+            run_verification(self.scu, self.dmm, target="C11", ref_rows=[(1, 1.5), (2, 3.0), (3, 4.5)])
+        self.assertEqual(self.scu._sim_state, before, "Unsupported target must not touch hardware state")
+
+
 def run_all_tests() -> None:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SimulationTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

@@ -18,7 +18,8 @@ NOMINAL_Z11 = {6: 8.2, 5: 7.5, 4: 6.2, 3: 5.1, 2: 4.7, 1: 4.1}
 NOMINAL_C11 = [("1.5", 1.5), ("3.0", 3.0), ("4.5", 4.5)]
 NOMINAL_L11 = [("56", 56.0), ("100", 100.0), ("220", 220.0)]
 BIT_WEIGHTS_OHM = [(0, 1, 0.5), (1, 2, 1.0), (2, 4, 2.0), (3, 8, 4.0), (4, 16, 8.0), (5, 32, 16.0)]
-EXPECTED_REF_COUNTS = {"R9": 64, "R11": 64, "Z11": 6, "C11": 3, "L11": 3}
+EXPECTED_REF_COUNTS = {"R9": 64, "R11": 64, "Z11": 6}
+SUPPORTED_VERIFY_TARGETS = tuple(EXPECTED_REF_COUNTS)
 
 
 def _require_safe_reset(scu: SCU3499A, context: str) -> None:
@@ -456,7 +457,7 @@ def run_verification(
     progress_cb: Optional[Callable[[int, int, dict], None]] = None,
 ) -> dict:
     """Verify R9, R11, or Z11 against stored reference file."""
-    if target not in EXPECTED_REF_COUNTS:
+    if target not in SUPPORTED_VERIFY_TARGETS:
         raise ValueError(f"Unsupported verification target: {target}")
     expected_ref_count = EXPECTED_REF_COUNTS[target]
     if len(ref_rows) != expected_ref_count:
@@ -506,8 +507,6 @@ def run_verification(
                 scu.set_zener_biased(pos)
                 time.sleep(delay_sec)
                 meas = dmm.read_dc_voltage(sim_zener_idx=pos)
-            else:
-                raise ValueError(f"Unsupported verification target: {target}")
 
             err = round(meas - ref_val, 6)
             err_pct = round((err / ref_val) * 100.0, 3) if ref_val != 0 else 0.0

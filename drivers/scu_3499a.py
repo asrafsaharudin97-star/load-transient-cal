@@ -174,19 +174,32 @@ class SCU3499A:
     def safe_reset_all(self) -> List[str]:
         """Mandatory failsafe: turn ALL resistor, zener, C11, and L11 relays OFF."""
         self._log("SAFE RESET -> R9=255, R11=255, Z11=0, C11=OPEN, L11=OPEN")
-        failed: List[str] = []
-        for desc, fn in (
+        steps = [
             ("set_r9(255)", lambda: self.set_r9(255)),
             ("set_r11(255)", lambda: self.set_r11(255)),
             ("disengage_r11_switch()", self.disengage_r11_switch),
             ("set_zener_biased(0)", lambda: self.set_zener_biased(0)),
             ("select_c11('OPEN')", lambda: self.select_c11("OPEN")),
             ("select_l11('OPEN')", lambda: self.select_l11("OPEN")),
-        ):
+        ]
+        if not self.simulate and self._inst is None:
+            try:
+                self.connect()
+            except Exception as exc:
+                self._logger.error("SAFE RESET connection failed: %s", exc)
+                self._log(f"SAFE RESET WARNING (connect): {exc}")
+                return [desc for desc, _ in steps]
+        failed: List[str] = []
+        for index, (desc, fn) in enumerate(steps):
             try:
                 fn()
             except Exception as exc:
                 self._logger.error("SAFE RESET step %s failed: %s", desc, exc)
                 self._log(f"SAFE RESET WARNING ({desc}): {exc}")
                 failed.append(desc)
+                if not self.simulate and self._inst is None:
+                    for remaining_desc, _ in steps[index + 1:]:
+                        failed.append(remaining_desc)
+                    self._log("SAFE RESET aborted: SCU disconnected; remaining steps skipped.")
+                    break
         return failed

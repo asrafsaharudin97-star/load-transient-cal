@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -112,6 +113,7 @@ class LoadTransientCalApp(tk.Tk):
         self.worker_thread: Optional[threading.Thread] = None
         self.pretest_thread: Optional[threading.Thread] = None
         self.reset_thread: Optional[threading.Thread] = None
+        self.teardown_thread: Optional[threading.Thread] = None
 
         # Monotonic elapsed-time controller state
         self._timer_start: Optional[float] = None
@@ -176,7 +178,7 @@ class LoadTransientCalApp(tk.Tk):
             if not isinstance(data, dict):
                 raise json.JSONDecodeError("config root must be a JSON object", "", 0)
             return data
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             _logger.warning("Failed to load config %s (%s); falling back to defaults.", self.config_path, exc)
             return default_cfg
 
@@ -199,8 +201,81 @@ class LoadTransientCalApp(tk.Tk):
     def _is_busy(self) -> bool:
         return any(
             t is not None and t.is_alive()
-            for t in (self.worker_thread, self.pretest_thread, self.reset_thread)
+            for t in (self.worker_thread, self.pretest_thread, self.reset_thread, self.teardown_thread)
         )
+
+    def _prompt_operator(self, title: str, message: str) -> bool:
+        done_ev = threading.Event()
+        decision = {"ok": False}
+        dialog_holder: dict = {"dialog": None}
+
+        def _ask() -> None:
+            if done_ev.is_set():
+                return
+            dialog = tk.Toplevel(self)
+            dialog_holder["dialog"] = dialog
+            dialog.title(title)
+            dialog.configure(bg=BG_CARD)
+            dialog.resizable(False, False)
+            dialog.transient(self)
+            dialog.grab_set()
+
+            def _finish(ok: bool) -> None:
+                decision["ok"] = ok
+                try:
+                    dialog.grab_release()
+                except tk.TclError:
+                    pass
+                dialog.destroy()
+                done_ev.set()
+
+            tk.Label(
+                dialog, text=message, bg=BG_CARD, fg=TEXT_MAIN,
+                wraplength=420, justify="left", padx=16, pady=12,
+            ).pack(fill="x")
+            row = tk.Frame(dialog, bg=BG_CARD)
+            row.pack(fill="x", padx=16, pady=(0, 12))
+            tk.Button(
+                row, text="OK", command=lambda: _finish(True), bg=ACCENT, fg="#ffffff",
+                relief="flat", padx=14, pady=4, cursor="hand2",
+            ).pack(side="right", padx=(6, 0))
+            tk.Button(
+                row, text="Cancel", command=lambda: _finish(False), bg=BG_CARD, fg=TEXT_MAIN,
+                relief="flat", padx=14, pady=4, cursor="hand2",
+            ).pack(side="right")
+            dialog.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
+            dialog.update_idletasks()
+            dialog.lift()
+            dialog.focus_force()
+
+        def _dismiss() -> None:
+            dialog = dialog_holder.get("dialog")
+            if dialog is not None:
+                try:
+                    dialog.grab_release()
+                except tk.TclError:
+                    pass
+                try:
+                    dialog.destroy()
+                except tk.TclError:
+                    pass
+                dialog_holder["dialog"] = None
+            done_ev.set()
+
+        self._safe_after(0, _ask)
+        deadline = time.monotonic() + 300.0
+        while not done_ev.wait(timeout=0.1):
+            if (
+                self.cancel_event.is_set()
+                or self._shutdown_event.is_set()
+                or time.monotonic() >= deadline
+            ):
+                self._safe_after(0, _dismiss)
+                return False
+        if self.cancel_event.is_set() or self._shutdown_event.is_set():
+            self._safe_after(0, _dismiss)
+            return False
+        return decision["ok"]
 
     def _rebuild_drivers(self) -> None:
         self._close_drivers()
@@ -307,7 +382,7 @@ class LoadTransientCalApp(tk.Tk):
     def _open_latest_report(self, path: Optional[Path]) -> None:
         if path is not None:
             target = Path(path)
-            if target.suffix.lower() == ".xlsx" and target.exists():
+            if target.suffix.lower() in (".xlsx", ".txt") and target.exists():
                 self._open_path(target)
                 return
         reports_dir = self._resolve_dir("reports_dir", "Reports")
@@ -318,20 +393,20 @@ class LoadTransientCalApp(tk.Tk):
             ]
         except OSError:
             candidates = []
-        if candidates:
-            latest = max(candidates, key=lambda p: p.stat().st_mtime)
+        latest = None
+        latest_mtime = -1.0
+        for candidate in candidates:
+            try:
+                mtime = candidate.stat().st_mtime
+            except OSError:
+                continue
+            if mtime > latest_mtime:
+                latest = candidate
+                latest_mtime = mtime
+        if latest is not None:
             self._open_path(latest)
             return
         self._open_path(reports_dir)
-
-    def _refresh_report_buttons(self) -> None:
-        for attr in ("btn_open_cal_report", "btn_open_verify_report"):
-            btn = getattr(self, attr, None)
-            if btn is not None:
-                try:
-                    btn.configure(state="normal")
-                except tk.TclError:
-                    pass
 
     # ---------------- PRE-TEST EQUIPMENT CONNECTION CHECK ----------------
     def _pretest_equipment_check(self, needs_dmm: bool, needs_lcr: bool) -> Tuple[bool, str]:
@@ -613,7 +688,7 @@ class LoadTransientCalApp(tk.Tk):
         self.cancel_event.set()
         self._stop_elapsed_timer(record=True)
         threads = [
-            t for t in (self.worker_thread, self.pretest_thread)
+            t for t in (self.worker_thread, self.pretest_thread, self.teardown_thread)
             if t is not None and t.is_alive()
         ]
 
@@ -622,7 +697,7 @@ class LoadTransientCalApp(tk.Tk):
                 thread.join(timeout=3.0)
             still_busy = any(
                 t is not None and t.is_alive()
-                for t in (self.worker_thread, self.pretest_thread)
+                for t in (self.worker_thread, self.pretest_thread, self.teardown_thread)
             )
             if still_busy:
                 self._log_async("Safe Reset skipped: background operation still active after timeout.")
@@ -636,10 +711,22 @@ class LoadTransientCalApp(tk.Tk):
                     ),
                 ))
                 return
+            failed: List[str] = []
             try:
-                self.scu.safe_reset_all()
+                failed = self.scu.safe_reset_all()
             except Exception as exc:
                 self._log_async(f"Safe Reset error: {exc}")
+                failed = ["safe_reset_all raised"]
+            if failed:
+                msg = "Safe Reset failed: " + ", ".join(failed)
+                self._log_async(msg)
+                self._safe_after(0, lambda m=msg: (
+                    self._set_status_error("lbl_cal_status", "lbl_v_status"),
+                    self.lbl_cal_status.configure(text="RESET FAILED", fg=ROSE),
+                    self.lbl_v_status.configure(text="RESET FAILED", fg=ROSE),
+                    messagebox.showerror("Safe Reset Failed", m),
+                ))
+                return
             self._safe_after(0, lambda: (
                 self.lbl_cal_status.configure(text="SAFE RESET", fg=ROSE),
                 self.lbl_v_status.configure(text="SAFE RESET", fg=ROSE),
@@ -916,32 +1003,10 @@ class LoadTransientCalApp(tk.Tk):
         def _prompt_before_z11() -> bool:
             if not (self.cfg.get("pause_before_z11", False) and is_live):
                 return True
-            done_ev = threading.Event()
-            decision = {"ok": False}
-
-            def _ask() -> None:
-                try:
-                    decision["ok"] = bool(
-                        messagebox.askokcancel(
-                            "Zener Bias Check",
-                            "Ensure Zener Bias is turned ON for Z11, then click OK.",
-                        )
-                    )
-                finally:
-                    done_ev.set()
-
-            self._safe_after(0, _ask)
-            deadline = time.monotonic() + 300.0
-            while not done_ev.wait(timeout=0.1):
-                if (
-                    self.cancel_event.is_set()
-                    or self._shutdown_event.is_set()
-                    or time.monotonic() >= deadline
-                ):
-                    return False
-            if self.cancel_event.is_set() or self._shutdown_event.is_set():
-                return False
-            return decision["ok"]
+            return self._prompt_operator(
+                "Zener Bias Check",
+                "Ensure Zener Bias is turned ON for Z11, then click OK.",
+            )
 
         def _worker() -> None:
             try:
@@ -954,6 +1019,11 @@ class LoadTransientCalApp(tk.Tk):
                     ))
                     return
 
+                if self.cancel_event.is_set():
+                    self._safe_after(0, lambda: self.lbl_cal_status.configure(text="STOPPED", fg=ROSE))
+                    self._play_completion_sound(passed=False)
+                    return
+
                 if need_lcr_pre_reset:
                     failed = self.scu.safe_reset_all()
                     if failed:
@@ -962,6 +1032,13 @@ class LoadTransientCalApp(tk.Tk):
                         )
                 if need_2w_null:
                     self.dmm.perform_2w_null()
+                    if not self._prompt_operator(
+                        "2W NULL Complete",
+                        "2W NULL complete. Reconnect DMM leads to the test jig, then click OK to start sweep.",
+                    ):
+                        self._safe_after(0, lambda: self.lbl_cal_status.configure(text="STOPPED", fg=ROSE))
+                        self._play_completion_sound(passed=False)
+                        return
 
                 self._safe_after(0, lambda: self.lbl_cal_status.configure(text="RUNNING...", fg=AMBER))
                 cdir = self._resolve_dir("calibration_dir", "calibration")
@@ -975,7 +1052,7 @@ class LoadTransientCalApp(tk.Tk):
                         stage_cb=_stage,
                         before_z11_cb=_prompt_before_z11,
                     )
-                    if not res.get("cancelled"):
+                    if res.get("all_passed"):
                         if len(res["r9"]) == 64:
                             self.r9_data = res["r9"]
                         if len(res["r11"]) == 64:
@@ -986,7 +1063,7 @@ class LoadTransientCalApp(tk.Tk):
 
                 elif mode == "LCR All":
                     res = run_lcr_all_calibration(self.scu, self.lcr, self.cfg, cancel_event=self.cancel_event, stage_cb=_stage)
-                    if not res.get("cancelled"):
+                    if res.get("all_passed"):
                         if len(res["c11"]) == 3:
                             self.c11_data = res["c11"]
                         if len(res["l11"]) == 3:
@@ -1006,12 +1083,12 @@ class LoadTransientCalApp(tk.Tk):
                         self._safe_after(0, lambda: self.lbl_cal_status.configure(text="STOPPED", fg=ROSE))
                         self._play_completion_sound(passed=False)
                         return
-                    if len(vals) == 64:
+                    ev = evaluate_resistor_sweep(vals, pos0_max=float(lim.get("pos0_max_ohm", 0.25)), step_min=float(lim.get("step_min_ohm", 0.15)))
+                    if ev["status"] == "PASS" and len(vals) == 64:
                         if mode == "R9":
                             self.r9_data = vals
                         else:
                             self.r11_data = vals
-                    ev = evaluate_resistor_sweep(vals, pos0_max=float(lim.get("pos0_max_ohm", 0.25)), step_min=float(lim.get("step_min_ohm", 0.15)))
                     self._safe_after(0, lambda: self._handle_single_outcome(mode, ev["status"] == "PASS", ev.get("faulty_bits", []), cdir))
 
                 elif mode == "Z11":
@@ -1024,9 +1101,9 @@ class LoadTransientCalApp(tk.Tk):
                         self._safe_after(0, lambda: self.lbl_cal_status.configure(text="STOPPED", fg=ROSE))
                         self._play_completion_sound(passed=False)
                         return
-                    if len(z_res) == 6:
-                        self.z11_data = z_res
                     ev = evaluate_zener_sweep(z_res, tol_pct=float(lim.get("zener_tol_pct", 10.0)))
+                    if ev["status"] == "PASS" and len(z_res) == 6:
+                        self.z11_data = z_res
                     self._safe_after(0, lambda: self._handle_single_outcome("Z11", ev["status"] == "PASS", ev["issues"], cdir))
 
                 elif mode == "C11":
@@ -1039,9 +1116,9 @@ class LoadTransientCalApp(tk.Tk):
                         self._safe_after(0, lambda: self.lbl_cal_status.configure(text="STOPPED", fg=ROSE))
                         self._play_completion_sound(passed=False)
                         return
-                    if len(c_res) == 3:
-                        self.c11_data = c_res
                     ev = evaluate_cl_sweep("C11", c_res, tol_pct=float(lim.get("cl_tol_pct", 10.0)))
+                    if ev["status"] == "PASS" and len(c_res) == 3:
+                        self.c11_data = c_res
                     self._safe_after(0, lambda: self._handle_single_outcome("C11", ev["status"] == "PASS", ev["issues"], cdir))
 
                 elif mode == "L11":
@@ -1054,9 +1131,9 @@ class LoadTransientCalApp(tk.Tk):
                         self._safe_after(0, lambda: self.lbl_cal_status.configure(text="STOPPED", fg=ROSE))
                         self._play_completion_sound(passed=False)
                         return
-                    if len(l_res) == 3:
-                        self.l11_data = l_res
                     ev = evaluate_cl_sweep("L11", l_res, tol_pct=float(lim.get("cl_tol_pct", 10.0)))
+                    if ev["status"] == "PASS" and len(l_res) == 3:
+                        self.l11_data = l_res
                     self._safe_after(0, lambda: self._handle_single_outcome("L11", ev["status"] == "PASS", ev["issues"], cdir))
 
             except Exception as exc:
@@ -1098,7 +1175,6 @@ class LoadTransientCalApp(tk.Tk):
                 messagebox.showerror("Save/Export Failed", f"{group} passed, but saving files failed:\n\n{exc}")
                 return
             self.last_cal_report_path = Path(xlsx)
-            self._refresh_report_buttons()
             self.lbl_cal_status.configure(text="ALL PASS · AUTO-SAVED", fg=GREEN)
             self._append_log(f"{group} ALL PASS -> Auto-saved .txt & Excel: {xlsx.name}")
             self._play_completion_sound(passed=True)
@@ -1126,7 +1202,6 @@ class LoadTransientCalApp(tk.Tk):
                 messagebox.showerror("Save Failed", f"Could not save {bank}.txt:\n\n{exc}")
                 return
             self.last_cal_report_path = cdir / f"{bank}.txt"
-            self._refresh_report_buttons()
             self.lbl_cal_status.configure(text=f"{bank} PASS · AUTO-SAVED", fg=GREEN)
             self._append_log(f"{bank} PASS -> Auto-saved {bank}.txt")
             self._play_completion_sound(passed=True)
@@ -1221,7 +1296,6 @@ class LoadTransientCalApp(tk.Tk):
             return
         self.last_cal_report_path = Path(out)
         self.last_verify_report_path = Path(out)
-        self._refresh_report_buttons()
         self._append_log(f"Excel report exported -> {out}")
         messagebox.showinfo("Excel Report", f"Excel report (with charts) saved:\n{out}")
 
@@ -1346,7 +1420,7 @@ class LoadTransientCalApp(tk.Tk):
         need_2w_null = (
             wire_mode == "2W"
             and self.cfg.get("dmm_model") == "34401A"
-            and t in ("R9", "R11", "DMM All")
+            and t in ("R9", "R11")
         )
         if need_2w_null:
             if not messagebox.askokcancel("2W Probe Null", "Short the DMM probes for 2-Wire Null, then click OK."):
@@ -1368,8 +1442,20 @@ class LoadTransientCalApp(tk.Tk):
                     ))
                     return
 
+                if self.cancel_event.is_set():
+                    self._safe_after(0, lambda: self.lbl_v_status.configure(text="STOPPED", fg=ROSE))
+                    self._play_completion_sound(passed=False)
+                    return
+
                 if need_2w_null:
                     self.dmm.perform_2w_null()
+                    if not self._prompt_operator(
+                        "2W NULL Complete",
+                        "2W NULL complete. Reconnect DMM leads to the test jig, then click OK to start sweep.",
+                    ):
+                        self._safe_after(0, lambda: self.lbl_v_status.configure(text="STOPPED", fg=ROSE))
+                        self._play_completion_sound(passed=False)
+                        return
 
                 self._safe_after(0, lambda: self.lbl_v_status.configure(text="RUNNING...", fg=AMBER))
                 res = run_verification(
@@ -1408,10 +1494,17 @@ class LoadTransientCalApp(tk.Tk):
         if not res:
             self._render_empty_verify_chart()
             return
-        self.lbl_v_status.configure(
-            text=f"Max {res['max_err_pct']:.2f}% · {res['status']}",
-            fg=GREEN if res["status"] == "PASS" else ROSE,
-        )
+        issues = res.get("issues") or []
+        if res["status"] != "PASS" and issues:
+            self.lbl_v_status.configure(
+                text="FAIL · " + "; ".join(issues[:2]),
+                fg=ROSE,
+            )
+        else:
+            self.lbl_v_status.configure(
+                text=f"Max {res['max_err_pct']:.2f}% · {res['status']}",
+                fg=GREEN if res["status"] == "PASS" else ROSE,
+            )
         for item in self.v_tree.get_children():
             self.v_tree.delete(item)
         for r in res["rows"]:
@@ -1438,7 +1531,6 @@ class LoadTransientCalApp(tk.Tk):
             messagebox.showerror("Save Failed", f"Could not save verification dump:\n{out}\n\n{exc}")
             return
         self.last_verify_report_path = Path(out)
-        self._refresh_report_buttons()
         self._append_log(f"Saved verification dump -> {out}")
         messagebox.showinfo("Saved", f"Verification dump saved:\n{out}")
 
@@ -1638,6 +1730,18 @@ class LoadTransientCalApp(tk.Tk):
             messagebox.showerror("Invalid Settings", f"Enter valid numeric LCR frequencies.\n\n{exc}")
             return
 
+        wire_mode = self.cfg_vars["wire_mode"].get().strip()
+        dmm_model = self.cfg_vars["dmm_model"].get().strip()
+        if wire_mode not in ("2W", "4W"):
+            messagebox.showerror("Invalid Settings", "Wire Mode must be either '2W' or '4W'.")
+            return
+        if dmm_model not in ("34401A", "Fluke 8845A"):
+            messagebox.showerror("Invalid Settings", "DMM Model must be either '34401A' or 'Fluke 8845A'.")
+            return
+        if not (math.isfinite(c11_freq) and c11_freq > 0 and math.isfinite(l11_freq) and l11_freq > 0):
+            messagebox.showerror("Invalid Settings", "LCR frequencies must be finite positive numbers.")
+            return
+
         new_cfg = dict(self.cfg)
         for k in ("operator_name", "jig_id", "scu_address", "dmm_address", "dmm_model", "wire_mode", "lcr_address", "calibration_dir"):
             new_cfg[k] = self.cfg_vars[k].get().strip()
@@ -1763,7 +1867,7 @@ class LoadTransientCalApp(tk.Tk):
 
         _section("Part 2: How to Verify (Verify Tab)")
         _step(1, "Confirm valid reference .txt files exist in calibration/.")
-        _step(2, "Connect the required instrument, select DMM All, LCR All, or a single bank, and click Run.")
+        _step(2, "Connect the required instrument, select R9, R11, or Z11, and click Run.")
         _step(3, "2W Probe NULL (34401A in 2W mode for R9/R11): Follow the probe-shorting prompt to avoid false failures on low-resistance steps (e.g., Pos 0).")
         _step(4, "Review PASS/FAIL results on the table and chart. After the run finishes, export the Excel report or click Dump .txt to inspect raw data.")
 
@@ -1789,22 +1893,48 @@ class LoadTransientCalApp(tk.Tk):
         self._shutdown_event.set()
         self.cancel_event.set()
         self._stop_elapsed_timer(record=False)
-        for thread in (self.worker_thread, self.pretest_thread, self.reset_thread):
+        for thread in (self.worker_thread, self.pretest_thread, self.reset_thread, self.teardown_thread):
             if thread is not None and thread.is_alive():
                 thread.join(timeout=3.0)
         if self._is_busy():
-            self._append_log("Close skipped safe reset/driver teardown: background operation still active.")
+            self._append_log("Close requested while background operation is still active after timeout.")
+            force_close = messagebox.askyesno(
+                "Background Operation Active",
+                "A background operation is still active after waiting. "
+                "Force close now? Relays may remain ON.\n\n"
+                "Choose No to keep the app open and wait for the operation to finish.",
+            )
+            if not force_close:
+                self._shutdown_event.clear()
+                self._append_log("Close cancelled; waiting for background operation to finish.")
+                return
+            self._append_log("Force close confirmed; safe reset/driver teardown skipped.")
             self.destroy()
             return
 
         def _teardown() -> None:
+            failed = []
             try:
-                self.scu.safe_reset_all()
-            except Exception:
-                pass
+                failed = self.scu.safe_reset_all()
+            except Exception as exc:
+                self._log_async(f"Shutdown safe reset error: {exc}")
+            if failed:
+                self._log_async("Shutdown safe reset incomplete: " + ", ".join(failed))
             self._close_drivers()
 
-        teardown_thread = threading.Thread(target=_teardown, daemon=False)
-        teardown_thread.start()
-        teardown_thread.join()
+        self.teardown_thread = threading.Thread(target=_teardown, daemon=True)
+        self.teardown_thread.start()
+        self.teardown_thread.join(timeout=8.0)
+        if self.teardown_thread.is_alive():
+            self._append_log("Shutdown teardown timed out; safe reset may be incomplete.")
+            force_close = messagebox.askyesno(
+                "Safe Reset Still Running",
+                "Safe reset is still running. Force close now? Relays may remain ON.\n\n"
+                "Choose No to keep the app open while safe reset continues.",
+            )
+            if not force_close:
+                self._shutdown_event.clear()
+                self._append_log("Close cancelled; safe reset is still running.")
+                return
+            self._append_log("Force close confirmed; safe reset may be incomplete.")
         self.destroy()

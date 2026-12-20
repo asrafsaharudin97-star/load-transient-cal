@@ -117,7 +117,8 @@ def build() -> None:
     if exe_file.exists():
         print(f"[build_exe] SUCCESS: Build completed successfully at {exe_file}")
     else:
-        print("[build_exe] WARNING: Executable not found at expected path!")
+        print(f"[build_exe] ERROR: Executable not found at expected path: {exe_file}")
+        sys.exit(1)
 
     if "--zip" in sys.argv:
         make_zip(dist_dir)
