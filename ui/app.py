@@ -1,4 +1,4 @@
-"""Minimalist v6 Desktop GUI (5 Tabs: Calibrate | Verify | Results | Settings | About) with Equipment Status Bar, Pre-Test Check, Elapsed Timer, Sound & Dedicated Stop."""
+"""Minimalist v6 Desktop GUI (6 Tabs: Calibrate | Verify | Results | Settings | About | Guide) with Equipment Status Bar, Pre-Test Check, Elapsed Timer, Sound & Dedicated Stop."""
 
 from __future__ import annotations
 
@@ -105,6 +105,8 @@ class LoadTransientCalApp(tk.Tk):
         self.c11_data: List[dict] = []
         self.l11_data: List[dict] = []
         self.verify_result: Optional[dict] = None
+        self.last_cal_report_path: Optional[Path] = None
+        self.last_verify_report_path: Optional[Path] = None
         self.cancel_event = threading.Event()
         self._shutdown_event = threading.Event()
         self.worker_thread: Optional[threading.Thread] = None
@@ -284,13 +286,14 @@ class LoadTransientCalApp(tk.Tk):
         threading.Thread(target=_beep, daemon=True).start()
 
     # ---------------- OS FOLDER / FILE LAUNCHER ----------------
-    def _open_path(self, target: Path) -> None:
+    def _open_path(self, path: Path) -> None:
         try:
-            if not target.suffix:
-                target.mkdir(parents=True, exist_ok=True)
+            target = Path(path)
             if not target.exists():
-                messagebox.showwarning("Not Found", f"Path does not exist:\n{target}")
-                return
+                if target.suffix:
+                    messagebox.showinfo("File Not Found", f"The file does not exist yet:\n{target}")
+                    return
+                target.mkdir(parents=True, exist_ok=True)
             if sys.platform == "win32":
                 os.startfile(str(target))
             elif sys.platform == "darwin":
@@ -298,8 +301,37 @@ class LoadTransientCalApp(tk.Tk):
             else:
                 subprocess.Popen(["xdg-open", str(target)])
             self._append_log(f"Opened path -> {target}")
-        except Exception as exc:
-            messagebox.showerror("Open Failed", f"Could not open:\n{target}\n\n{exc}")
+        except OSError as exc:
+            messagebox.showerror("Open Failed", f"Could not open:\n{path}\n\n{exc}")
+
+    def _open_latest_report(self, path: Optional[Path]) -> None:
+        if path is not None:
+            target = Path(path)
+            if target.suffix.lower() == ".xlsx" and target.exists():
+                self._open_path(target)
+                return
+        reports_dir = self._resolve_dir("reports_dir", "Reports")
+        try:
+            candidates = [
+                p for p in reports_dir.iterdir()
+                if p.is_file() and p.suffix.lower() == ".xlsx"
+            ]
+        except OSError:
+            candidates = []
+        if candidates:
+            latest = max(candidates, key=lambda p: p.stat().st_mtime)
+            self._open_path(latest)
+            return
+        self._open_path(reports_dir)
+
+    def _refresh_report_buttons(self) -> None:
+        for attr in ("btn_open_cal_report", "btn_open_verify_report"):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                try:
+                    btn.configure(state="normal")
+                except tk.TclError:
+                    pass
 
     # ---------------- PRE-TEST EQUIPMENT CONNECTION CHECK ----------------
     def _pretest_equipment_check(self, needs_dmm: bool, needs_lcr: bool) -> Tuple[bool, str]:
@@ -396,6 +428,7 @@ class LoadTransientCalApp(tk.Tk):
             ("results", "Results"),
             ("settings", "Settings"),
             ("about", "About"),
+            ("guide", "Guide"),
         ]:
             b = tk.Button(
                 center, text=label, command=lambda k=key: self._show_page(k),
@@ -628,6 +661,7 @@ class LoadTransientCalApp(tk.Tk):
         self._build_results_page()
         self._build_settings_page()
         self._build_about_page()
+        self._build_guide_page()
 
     def _show_page(self, key: str) -> None:
         for k, frame in self.pages.items():
@@ -683,6 +717,16 @@ class LoadTransientCalApp(tk.Tk):
             bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
         )
         self.btn_export_cal_xlsx.pack(side="left", padx=(4, 0))
+        self.btn_open_cal_folder = tk.Button(
+            actions, text="Open Folder", command=lambda: self._open_path(self._resolve_dir("reports_dir", "Reports")),
+            bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
+        )
+        self.btn_open_cal_folder.pack(side="left", padx=4)
+        self.btn_open_cal_report = tk.Button(
+            actions, text="Open Report", command=lambda: self._open_latest_report(self.last_cal_report_path),
+            bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
+        )
+        self.btn_open_cal_report.pack(side="left", padx=(4, 0))
 
         card = tk.Frame(page, bg=BG_CARD, padx=18, pady=14, highlightbackground=BORDER, highlightthickness=1)
         card.pack(fill="both", expand=True)
@@ -1053,6 +1097,8 @@ class LoadTransientCalApp(tk.Tk):
                 self._play_completion_sound(passed=False)
                 messagebox.showerror("Save/Export Failed", f"{group} passed, but saving files failed:\n\n{exc}")
                 return
+            self.last_cal_report_path = Path(xlsx)
+            self._refresh_report_buttons()
             self.lbl_cal_status.configure(text="ALL PASS · AUTO-SAVED", fg=GREEN)
             self._append_log(f"{group} ALL PASS -> Auto-saved .txt & Excel: {xlsx.name}")
             self._play_completion_sound(passed=True)
@@ -1079,6 +1125,8 @@ class LoadTransientCalApp(tk.Tk):
                 self._play_completion_sound(passed=False)
                 messagebox.showerror("Save Failed", f"Could not save {bank}.txt:\n\n{exc}")
                 return
+            self.last_cal_report_path = cdir / f"{bank}.txt"
+            self._refresh_report_buttons()
             self.lbl_cal_status.configure(text=f"{bank} PASS · AUTO-SAVED", fg=GREEN)
             self._append_log(f"{bank} PASS -> Auto-saved {bank}.txt")
             self._play_completion_sound(passed=True)
@@ -1171,6 +1219,9 @@ class LoadTransientCalApp(tk.Tk):
             self._play_completion_sound(passed=False)
             messagebox.showerror("Export Failed", f"Could not export Excel report:\n\n{exc}")
             return
+        self.last_cal_report_path = Path(out)
+        self.last_verify_report_path = Path(out)
+        self._refresh_report_buttons()
         self._append_log(f"Excel report exported -> {out}")
         messagebox.showinfo("Excel Report", f"Excel report (with charts) saved:\n{out}")
 
@@ -1215,6 +1266,16 @@ class LoadTransientCalApp(tk.Tk):
             act, text="Export .xlsx", command=self._export_excel, bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
         )
         self.btn_export_verify_xlsx.pack(side="left", padx=(4, 0))
+        self.btn_open_verify_folder = tk.Button(
+            act, text="Open Folder", command=lambda: self._open_path(self._resolve_dir("reports_dir", "Reports")),
+            bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
+        )
+        self.btn_open_verify_folder.pack(side="left", padx=4)
+        self.btn_open_verify_report = tk.Button(
+            act, text="Open Report", command=lambda: self._open_latest_report(self.last_verify_report_path),
+            bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
+        )
+        self.btn_open_verify_report.pack(side="left", padx=(4, 0))
 
         card = tk.Frame(page, bg=BG_CARD, padx=18, pady=14, highlightbackground=BORDER, highlightthickness=1)
         card.pack(fill="both", expand=True)
@@ -1376,6 +1437,8 @@ class LoadTransientCalApp(tk.Tk):
             self._play_completion_sound(passed=False)
             messagebox.showerror("Save Failed", f"Could not save verification dump:\n{out}\n\n{exc}")
             return
+        self.last_verify_report_path = Path(out)
+        self._refresh_report_buttons()
         self._append_log(f"Saved verification dump -> {out}")
         messagebox.showinfo("Saved", f"Verification dump saved:\n{out}")
 
@@ -1391,15 +1454,19 @@ class LoadTransientCalApp(tk.Tk):
         btns = tk.Frame(top, bg=BG_DARK)
         btns.pack(side="right")
         tk.Button(
-            btns, text="Open Reports (.xlsx)", command=lambda: self._open_path(self._resolve_dir("reports_dir", "Reports")),
+            btns, text="Open Reports Folder", command=lambda: self._open_path(self._resolve_dir("reports_dir", "Reports")),
             bg=ACCENT, fg="#ffffff", relief="flat", padx=12, pady=5, font=("Segoe UI", 9, "bold"), cursor="hand2"
         ).pack(side="left", padx=4)
         tk.Button(
-            btns, text="Open Calibration (.txt)", command=lambda: self._open_path(self._resolve_dir("calibration_dir", "calibration")),
+            btns, text="Open Calibration Folder", command=lambda: self._open_path(self._resolve_dir("calibration_dir", "calibration")),
             bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
         ).pack(side="left", padx=4)
         tk.Button(
             btns, text="Open Logs (.log)", command=lambda: self._open_path(self._resolve_dir("logs_dir", "Logs")),
+            bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
+        ).pack(side="left", padx=4)
+        tk.Button(
+            btns, text="Open Selected File", command=self._on_open_selected_result,
             bg=BG_CARD, fg=TEXT_MAIN, relief="flat", padx=12, pady=5, font=("Segoe UI", 9), cursor="hand2"
         ).pack(side="left", padx=4)
         tk.Button(
@@ -1462,7 +1529,7 @@ class LoadTransientCalApp(tk.Tk):
         if not sel:
             return
         target = self._result_row_paths.get(sel[0])
-        if target:
+        if target and target.suffix.lower() in (".xlsx", ".txt", ".log"):
             self._open_path(target)
 
     # ---- PAGE 4: SETTINGS ----
@@ -1615,6 +1682,95 @@ class LoadTransientCalApp(tk.Tk):
             row.pack(fill="x")
             tk.Label(row, text=label, bg=BG_CARD, fg=TEXT_MUTED, width=18, anchor="w", font=("Segoe UI", 9, "bold")).pack(side="left")
             tk.Label(row, text=value, bg=BG_CARD, fg=TEXT_MAIN, anchor="w", font=("Segoe UI", 9)).pack(side="left")
+
+    # ---- PAGE 6: GUIDE ----
+    def _build_guide_page(self) -> None:
+        page = tk.Frame(self.container, bg=BG_DARK)
+        self.pages["guide"] = page
+
+        canvas = tk.Canvas(page, bg=BG_DARK, highlightthickness=0, bd=0)
+        scrollbar = tk.Scrollbar(page, orient="vertical", command=canvas.yview)
+
+        inner = tk.Frame(canvas, bg=BG_DARK)
+
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        def _on_mousewheel(event):
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        def _on_enter(event):
+            canvas.bind_all("<MouseWheel>", _on_mousewheel)
+            canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
+            canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
+
+        def _on_leave(event):
+            canvas.unbind_all("<MouseWheel>")
+            canvas.unbind_all("<Button-4>")
+            canvas.unbind_all("<Button-5>")
+
+        canvas.bind("<Enter>", _on_enter)
+        canvas.bind("<Leave>", _on_leave)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        card = tk.Frame(inner, bg=BG_CARD, padx=26, pady=22, highlightbackground=BORDER, highlightthickness=1)
+        card.pack(fill="x", padx=40)
+
+        tk.Label(card, text="Operator Guide", bg=BG_CARD, fg="#ffffff", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 16))
+
+        def _section(title):
+            tk.Frame(card, bg=BORDER, height=1).pack(fill="x", pady=(14, 10))
+            tk.Label(card, text=title, bg=BG_CARD, fg="#ffffff", font=("Segoe UI", 11, "bold"), anchor="w", justify="left").pack(anchor="w", pady=(0, 8))
+
+        def _subsection(title):
+            tk.Label(card, text=title, bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 9, "bold"), anchor="w", justify="left").pack(anchor="w", pady=(8, 4))
+
+        def _step(num, text):
+            row = tk.Frame(card, bg=BG_CARD, pady=2)
+            row.pack(fill="x")
+            tk.Label(row, text=f"{num}.", bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 9)).pack(side="left", anchor="nw")
+            tk.Label(row, text=text, bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=700).pack(side="left", padx=(6, 0))
+
+        def _bullet(text):
+            row = tk.Frame(card, bg=BG_CARD, pady=2)
+            row.pack(fill="x")
+            tk.Label(row, text="\u2022", bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 9)).pack(side="left", anchor="nw")
+            tk.Label(row, text=text, bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=700).pack(side="left", padx=(6, 0))
+
+        _section("Before You Start")
+        _step(1, "Turn on the HP 3499A SCU, DMM (Agilent 34401A / Fluke 8845A), and Keysight E4980A LCR Meter, and check all GPIB cables.")
+        _step(2, "Confirm the top mode is set to LIVE (not SIM).")
+        _step(3, "Enter Operator Name and Jig ID so they appear in the Excel report.")
+        _step(4, "Click Pre-Test Check and verify all required instruments show OK.")
+
+        _section("Part 1: How to Calibrate (Calibrate Tab)")
+        _subsection("DMM Calibration (DMM All: R9 \u2192 R11 \u2192 Z11):")
+        _step(1, "Connect DMM leads to the jig (2W or 4W as set in Settings).")
+        _step(2, "Select DMM All (or R9 / R11 / Z11) and click Run.")
+        _step(3, "2W Probe NULL (34401A in 2W mode): When prompted, short the DMM probe tips together and click OK to subtract lead resistance, then reconnect to the jig.")
+        _step(4, "Before Z11: Confirm the Z11 setup when prompted, then continue.")
+        _step(5, "ALL PASS auto-backs up old files to calibration/Backup/, saves new .txt files, and generates the Excel report. WARN / FAIL / CANCELLED will NOT overwrite existing files \u2014 check flagged rows and faulty relay bits (Bit 0\u20135).")
+
+        _subsection("LCR Calibration (LCR All: C11 \u2192 L11):")
+        _step(1, "Connect the Keysight E4980A LCR Meter.")
+        _step(2, "Select LCR All (or C11 / L11) and click Run.")
+        _step(3, "Confirm the Pre-LCR Safety Gate prompt before the sweep begins.")
+        _step(4, "On ALL PASS, C11.txt, L11.txt, and the Excel report save automatically.")
+
+        _section("Part 2: How to Verify (Verify Tab)")
+        _step(1, "Confirm valid reference .txt files exist in calibration/.")
+        _step(2, "Connect the required instrument, select DMM All, LCR All, or a single bank, and click Run.")
+        _step(3, "2W Probe NULL (34401A in 2W mode for R9/R11): Follow the probe-shorting prompt to avoid false failures on low-resistance steps (e.g., Pos 0).")
+        _step(4, "Review PASS/FAIL results on the table and chart. After the run finishes, export the Excel report or click Dump .txt to inspect raw data.")
+
+        _section("Safety \u0026 Quick Tips")
+        _bullet("Safe Reset: Click Safe Reset anytime to safely turn off all SCU relays.")
+        _bullet("Do not change Settings or close the app while a sweep, Pre-Test, or Safe Reset is active.")
+        _bullet("Use the Results tab to browse saved .txt / .xlsx files, and open the Log drawer if ERROR appears.")
 
     # ---------------- LOG DRAWER ----------------
     def _build_log_drawer(self) -> None:
