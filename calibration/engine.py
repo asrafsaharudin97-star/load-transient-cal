@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import time
@@ -26,6 +27,24 @@ def _require_safe_reset(scu: SCU3499A, context: str) -> None:
     failed = scu.safe_reset_all()
     if failed:
         raise RuntimeError(f"Safe reset failed before {context}: {', '.join(failed)}")
+
+
+def _make_stage_cb(stage_cb):
+    """Normalize stage callbacks: pass live value when accepted, else legacy 3-arg form."""
+    if stage_cb is None:
+        return None
+    try:
+        params = inspect.signature(stage_cb).parameters.values()
+        positional = [
+            p for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        accepts_value = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params) or len(positional) >= 4
+    except (TypeError, ValueError):
+        accepts_value = True
+    if accepts_value:
+        return lambda name, cur, tot, value: stage_cb(name, cur, tot, value)
+    return lambda name, cur, tot, value: stage_cb(name, cur, tot)
 
 
 def evaluate_resistor_sweep(
@@ -159,13 +178,14 @@ def run_resistor_calibration(
     step_min: float = 0.15,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    sim_step_delay_ms: int = 80,
 ) -> List[float]:
     """Sweep R9/R11 (0..63) with mutual-exclusion reset, 1x auto-retry on glitch, and 255 OFF failsafe."""
     if bank not in ("R9", "R11"):
         raise ValueError(f"Unsupported resistor bank: {bank}")
 
     values: List[float] = []
-    delay_sec = 0.004 if scu.simulate else max(0.01, settling_delay_ms / 1000.0)
+    delay_sec = max(0.0, sim_step_delay_ms / 1000.0) if scu.simulate else max(0.01, settling_delay_ms / 1000.0)
     retry_delay = 0.005 if scu.simulate else 0.15
     setter = scu.set_r9 if bank == "R9" else scu.set_r11
 
@@ -213,10 +233,11 @@ def run_zener_calibration(
     tol_pct: float = 10.0,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    sim_step_delay_ms: int = 80,
 ) -> List[Tuple[int, float]]:
     """Sweep Z11 (6 down to 1) with mutual-exclusion reset, 1x retry, and 0 OFF failsafe."""
     results: List[Tuple[int, float]] = []
-    delay_sec = 0.008 if scu.simulate else max(0.02, settling_delay_ms / 1000.0)
+    delay_sec = max(0.0, sim_step_delay_ms / 1000.0) if scu.simulate else max(0.02, settling_delay_ms / 1000.0)
     retry_delay = 0.005 if scu.simulate else 0.15
 
     try:
@@ -258,10 +279,11 @@ def run_c11_calibration(
     tol_pct: float = 10.0,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[int, int, dict], None]] = None,
+    sim_step_delay_ms: int = 80,
 ) -> List[dict]:
     """Sweep C11 (1.5, 3.0, 4.5 uF) using E4980A with Break-Before-Make and 1x retry."""
     results: List[dict] = []
-    delay_sec = 0.01 if scu.simulate else max(0.05, settling_delay_ms / 1000.0)
+    delay_sec = max(0.0, sim_step_delay_ms / 1000.0) if scu.simulate else max(0.05, settling_delay_ms / 1000.0)
     retry_delay = 0.01 if scu.simulate else 0.15
 
     try:
@@ -297,10 +319,11 @@ def run_l11_calibration(
     tol_pct: float = 10.0,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[int, int, dict], None]] = None,
+    sim_step_delay_ms: int = 80,
 ) -> List[dict]:
     """Sweep L11 (56, 100, 220 uH) using E4980A with Break-Before-Make and 1x retry."""
     results: List[dict] = []
-    delay_sec = 0.01 if scu.simulate else max(0.05, settling_delay_ms / 1000.0)
+    delay_sec = max(0.0, sim_step_delay_ms / 1000.0) if scu.simulate else max(0.05, settling_delay_ms / 1000.0)
     retry_delay = 0.01 if scu.simulate else 0.15
 
     try:
@@ -334,21 +357,24 @@ def run_dmm_all_calibration(
     dmm: DMMDriver,
     cfg: dict,
     cancel_event: Optional[threading.Event] = None,
-    stage_cb: Optional[Callable[[str, int, int], None]] = None,
+    stage_cb: Optional[Callable[..., None]] = None,
     before_z11_cb: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """1-click DMM group calibration (static probe): R9 -> R11 -> Z11 with Pass/Fail evaluation."""
     wire = cfg.get("wire_mode", "4W")
     delay_ms = int(cfg.get("settling_delay_ms", 100))
+    sim_delay_ms = int(cfg.get("sim_step_delay_ms", 80))
     lim = cfg.get("limits", {})
     pos0_max = float(lim.get("pos0_max_ohm", 0.25))
     step_min = float(lim.get("step_min_ohm", 0.15))
     z_tol = float(lim.get("zener_tol_pct", 10.0))
+    stage = _make_stage_cb(stage_cb)
 
     r9 = run_resistor_calibration(
         scu, dmm, bank="R9", wire_mode=wire, settling_delay_ms=delay_ms,
         pos0_max=pos0_max, step_min=step_min, cancel_event=cancel_event,
-        progress_cb=(lambda c, t, _: stage_cb("R9", c, t)) if stage_cb else None,
+        progress_cb=(lambda c, t, v: stage("R9", c, t, v)) if stage else None,
+        sim_step_delay_ms=sim_delay_ms,
     )
     if cancel_event and cancel_event.is_set():
         return {"cancelled": True, "all_passed": False, "r9": r9, "r11": [], "z11": [], "issues": ["Cancelled by operator"]}
@@ -356,7 +382,8 @@ def run_dmm_all_calibration(
     r11 = run_resistor_calibration(
         scu, dmm, bank="R11", wire_mode=wire, settling_delay_ms=delay_ms,
         pos0_max=pos0_max, step_min=step_min, cancel_event=cancel_event,
-        progress_cb=(lambda c, t, _: stage_cb("R11", c, t)) if stage_cb else None,
+        progress_cb=(lambda c, t, v: stage("R11", c, t, v)) if stage else None,
+        sim_step_delay_ms=sim_delay_ms,
     )
     if cancel_event and cancel_event.is_set():
         return {"cancelled": True, "all_passed": False, "r9": r9, "r11": r11, "z11": [], "issues": ["Cancelled by operator"]}
@@ -370,7 +397,8 @@ def run_dmm_all_calibration(
 
     z11 = run_zener_calibration(
         scu, dmm, settling_delay_ms=delay_ms, tol_pct=z_tol, cancel_event=cancel_event,
-        progress_cb=(lambda c, t, _: stage_cb("Z11", c, t)) if stage_cb else None,
+        progress_cb=(lambda c, t, v: stage("Z11", c, t, v)) if stage else None,
+        sim_step_delay_ms=sim_delay_ms,
     )
     try:
         scu.safe_reset_all()
@@ -407,22 +435,26 @@ def run_lcr_all_calibration(
     lcr: LCRE4980A,
     cfg: dict,
     cancel_event: Optional[threading.Event] = None,
-    stage_cb: Optional[Callable[[str, int, int], None]] = None,
+    stage_cb: Optional[Callable[..., None]] = None,
 ) -> dict:
     """1-click LCR E4980A group calibration: C11 -> L11 with Pass/Fail evaluation."""
     delay_ms = int(cfg.get("lcr_settling_delay_ms", 150))
+    sim_delay_ms = int(cfg.get("sim_step_delay_ms", 80))
     cl_tol = float(cfg.get("limits", {}).get("cl_tol_pct", 10.0))
+    stage = _make_stage_cb(stage_cb)
 
     c11 = run_c11_calibration(
         scu, lcr, settling_delay_ms=delay_ms, tol_pct=cl_tol, cancel_event=cancel_event,
-        progress_cb=(lambda c, t, _: stage_cb("C11", c, t)) if stage_cb else None,
+        progress_cb=(lambda c, t, v: stage("C11", c, t, v)) if stage else None,
+        sim_step_delay_ms=sim_delay_ms,
     )
     if cancel_event and cancel_event.is_set():
         return {"cancelled": True, "all_passed": False, "c11": c11, "l11": [], "issues": ["Cancelled by operator"]}
 
     l11 = run_l11_calibration(
         scu, lcr, settling_delay_ms=delay_ms, tol_pct=cl_tol, cancel_event=cancel_event,
-        progress_cb=(lambda c, t, _: stage_cb("L11", c, t)) if stage_cb else None,
+        progress_cb=(lambda c, t, v: stage("L11", c, t, v)) if stage else None,
+        sim_step_delay_ms=sim_delay_ms,
     )
     try:
         scu.safe_reset_all()
@@ -455,6 +487,7 @@ def run_verification(
     tol_pct: float = 2.0,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[int, int, dict], None]] = None,
+    sim_step_delay_ms: int = 80,
 ) -> dict:
     """Verify R9, R11, or Z11 against stored reference file."""
     if target not in SUPPORTED_VERIFY_TARGETS:
@@ -475,7 +508,7 @@ def run_verification(
         }
 
     rows: List[dict] = []
-    delay_sec = 0.004 if scu.simulate else max(0.01, settling_delay_ms / 1000.0)
+    delay_sec = max(0.0, sim_step_delay_ms / 1000.0) if scu.simulate else max(0.01, settling_delay_ms / 1000.0)
     max_err_pct = 0.0
     fail_count = 0
     cancelled = bool(cancel_event and cancel_event.is_set())

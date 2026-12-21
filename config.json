@@ -1,15 +1,15 @@
 {
   "simulate": false,
   "operator_name": "Lab Engineer",
-  "jig_id": "LCT-STN-01",
+  "jig_id": "LCT-STN-02",
   "pause_before_z11": false,
   "scu_address": "GPIB0::9::INSTR",
   "dmm_address": "GPIB0::23::INSTR",
   "dmm_model": "34401A",
   "wire_mode": "4W",
   "lcr_address": "GPIB0::17::INSTR",
-  "lcr_c11_freq_hz": 1000,
-  "lcr_l11_freq_hz": 10000,
+  "lcr_c11_freq_hz": 1000.0,
+  "lcr_l11_freq_hz": 10000.0,
   "lcr_level_v": 1.0,
   "ports": {
     "r9": 400,
@@ -42,6 +42,7 @@
   },
   "settling_delay_ms": 100,
   "lcr_settling_delay_ms": 150,
+  "sim_step_delay_ms": 80,
   "limits": {
     "pos0_max_ohm": 0.25,
     "step_min_ohm": 0.15,

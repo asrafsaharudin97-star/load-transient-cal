@@ -61,6 +61,7 @@ class SimulationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cls.cfg["sim_step_delay_ms"] = 2
         cls.scu, cls.dmm, cls.lcr = _make_drivers(cls.cfg)
         cls.dmm_res = run_dmm_all_calibration(cls.scu, cls.dmm, cls.cfg)
         cls.lcr_res = run_lcr_all_calibration(cls.scu, cls.lcr, cls.cfg)
@@ -133,7 +134,8 @@ class SimulationTests(unittest.TestCase):
             self.assertTrue(b1.exists() and b2.exists())
 
             v_res = run_verification(
-                self.scu, self.dmm, target="R9", ref_rows=read_resistor_cal(cal_dir / "R9.txt"), tol_pct=5.0
+                self.scu, self.dmm, target="R9", ref_rows=read_resistor_cal(cal_dir / "R9.txt"), tol_pct=5.0,
+                sim_step_delay_ms=2,
             )
             xlsx = generate_excel_report(
                 output_dir=rep_dir,
@@ -264,7 +266,8 @@ class SimulationTests(unittest.TestCase):
         dmm.configure_resistance = _record_configure  # type: ignore[method-assign]
         ref_rows = list(enumerate(self.dmm_res["r9"]))
         run_verification(
-            scu, dmm, target="R9", ref_rows=ref_rows, wire_mode="2W", settling_delay_ms=0
+            scu, dmm, target="R9", ref_rows=ref_rows, wire_mode="2W", settling_delay_ms=0,
+            sim_step_delay_ms=2,
         )
         self.assertTrue(dmm._null_active, "2W verification must preserve dmm._null_active")
         self.assertEqual(configure_calls, [], "Run verification must not re-send CONF:RES while NULL is active")
@@ -279,13 +282,16 @@ class SimulationTests(unittest.TestCase):
                 cancel.set()
 
         cancelled = run_verification(
-            scu, dmm, target="R9", ref_rows=ref_rows, cancel_event=cancel, progress_cb=_progress
+            scu, dmm, target="R9", ref_rows=ref_rows, cancel_event=cancel, progress_cb=_progress,
+            sim_step_delay_ms=2,
         )
         self.assertTrue(cancelled["cancelled"])
         self.assertEqual(cancelled["status"], "FAIL")
         self.assertLess(len(cancelled["rows"]), len(ref_rows))
 
-        truncated = run_verification(scu, dmm, target="R9", ref_rows=ref_rows[:10])
+        truncated = run_verification(
+            scu, dmm, target="R9", ref_rows=ref_rows[:10], sim_step_delay_ms=2,
+        )
         self.assertEqual(truncated["status"], "FAIL")
         self.assertEqual(truncated["rows"], [])
 
@@ -345,7 +351,10 @@ class SimulationTests(unittest.TestCase):
     def test_15_unsupported_verification_target_rejected(self) -> None:
         before = dict(self.scu._sim_state)
         with self.assertRaises(ValueError):
-            run_verification(self.scu, self.dmm, target="C11", ref_rows=[(1, 1.5), (2, 3.0), (3, 4.5)])
+            run_verification(
+                self.scu, self.dmm, target="C11", ref_rows=[(1, 1.5), (2, 3.0), (3, 4.5)],
+                sim_step_delay_ms=2,
+            )
         self.assertEqual(self.scu._sim_state, before, "Unsupported target must not touch hardware state")
 
 

@@ -190,16 +190,11 @@ class SCU3499A:
                 self._log(f"SAFE RESET WARNING (connect): {exc}")
                 return [desc for desc, _ in steps]
         failed: List[str] = []
-        for index, (desc, fn) in enumerate(steps):
+        for desc, fn in steps:
             try:
                 fn()
             except Exception as exc:
                 self._logger.error("SAFE RESET step %s failed: %s", desc, exc)
                 self._log(f"SAFE RESET WARNING ({desc}): {exc}")
                 failed.append(desc)
-                if not self.simulate and self._inst is None:
-                    for remaining_desc, _ in steps[index + 1:]:
-                        failed.append(remaining_desc)
-                    self._log("SAFE RESET aborted: SCU disconnected; remaining steps skipped.")
-                    break
         return failed
