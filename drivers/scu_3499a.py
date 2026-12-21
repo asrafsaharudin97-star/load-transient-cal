@@ -139,7 +139,8 @@ class SCU3499A:
         port = int(self.ports["z11"])
         self._sim_state["z11"] = zener_num
         if zener_num == 0:
-            self.write(f"SOUR:DIG:DATA:BYTE {port},0")
+            off_val = 255 if self.zener_cfg.get("invert_bits", False) else 0
+            self.write(f"SOUR:DIG:DATA:BYTE {port},{off_val}")
             sw10_off = self.zener_cfg.get("sw10_off_cmd", "")
             if sw10_off:
                 self.write(sw10_off)

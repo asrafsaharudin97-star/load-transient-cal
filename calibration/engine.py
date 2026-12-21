@@ -542,8 +542,12 @@ def run_verification(
                 meas = dmm.read_dc_voltage(sim_zener_idx=pos)
 
             err = round(meas - ref_val, 6)
-            err_pct = round((err / ref_val) * 100.0, 3) if ref_val != 0 else 0.0
-            passed = abs(err_pct) <= tol_pct
+            if ref_val != 0:
+                err_pct = round((err / ref_val) * 100.0, 3)
+                passed = abs(err_pct) <= tol_pct
+            else:
+                passed = abs(meas) <= (0.05 if target in ("R9", "R11") else 1e-6)
+                err_pct = 0.0 if passed else 100.0
             if abs(err_pct) > max_err_pct:
                 max_err_pct = abs(err_pct)
             if not passed:

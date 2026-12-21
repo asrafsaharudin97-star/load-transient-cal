@@ -371,7 +371,7 @@ class LoadTransientCalApp(tk.Tk):
                 try:
                     fn()
                 except Exception:
-                    pass
+                    _logger.exception("Queued UI callback failed")
         self._schedule_ui_poll()
 
     def _cancel_all_afters(self) -> None:
@@ -1885,7 +1885,7 @@ class LoadTransientCalApp(tk.Tk):
                     tol_pct=float(self.cfg.get("limits", {}).get("verify_tol_pct", 2.0)),
                     cancel_event=self.cancel_event,
                     sim_step_delay_ms=int(self.cfg.get("sim_step_delay_ms", 80)),
-                    progress_cb=lambda c, t, r: _v_stage(t, c, t, r),
+                    progress_cb=lambda c, tot, r, target=t: _v_stage(target, c, tot, r),
                 )
                 if self.cancel_event.is_set():
                     self._safe_after(0, lambda: self.lbl_v_status.configure(text="STOPPED", fg=ROSE))
@@ -2557,12 +2557,19 @@ class LoadTransientCalApp(tk.Tk):
             self._finalize_close()
             return
 
+        teardown_skipped = False
+
         # c) Run safe reset (c) then close all drivers (d) on a daemon thread.
         def _teardown() -> None:
+            nonlocal teardown_skipped
             try:
                 for thread in (self.worker_thread, self.pretest_thread):
                     if thread is not None and thread.is_alive():
                         thread.join(timeout=5.0)
+                if any(t is not None and t.is_alive() for t in (self.worker_thread, self.pretest_thread)):
+                    teardown_skipped = True
+                    self._log_async("Shutdown safe reset skipped: background operation still active after timeout.")
+                    return
                 failed: List[str] = []
                 try:
                     failed = self.scu.safe_reset_all()
@@ -2574,7 +2581,8 @@ class LoadTransientCalApp(tk.Tk):
                     self._reset_clean_done = True
             finally:
                 try:
-                    self._close_drivers()
+                    if not teardown_skipped:
+                        self._close_drivers()
                 finally:
                     self.teardown_thread = None
 
@@ -2582,7 +2590,7 @@ class LoadTransientCalApp(tk.Tk):
         self.teardown_thread.start()
         teardown_t = self.teardown_thread
         teardown_t.join(timeout=7.0)
-        if teardown_t.is_alive():
+        if teardown_t.is_alive() or teardown_skipped:
             self._append_log("Shutdown teardown timed out; safe reset may be incomplete.")
             force_close = self._confirm_force_close(
                 "Safe Reset Still Running",
