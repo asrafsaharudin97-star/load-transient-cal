@@ -16,7 +16,7 @@
 - `build/sync_version.py` — Generates `_build_meta.py`, `build/version_info.iss`, and `build/file_version_info.txt` from `version.py`.
 - `build/installer.iss` — Inno Setup 6 installer script (imports `version_info.iss` with `#ifndef` fallbacks, stable `AppId`, `PrivilegesRequired=lowest`, `users-modify` dirs, protects `config.json` and `calibration\*.txt`).
 - `build/build_exe.bat` — One-shot Windows build script (Python/PyInstaller checks, `sync_version.py`, PyInstaller `--onedir` with `--version-file` and `_build_meta`, auto-detects `ISCC.exe` for Inno Setup).
-- `build_exe.py` / `LoadTransientCal.spec` — Python PyInstaller one-folder packaging (`build_exe.py` calls `sync_version()` and reads `APP_EXE_NAME` from `version.py`).
+- `LoadTransientCal.spec` — PyInstaller spec file (legacy/generated reference; use `build/build_exe.bat` for builds).
 - `asset/` — Application icons.
 
 ## Data & Control Flow
@@ -48,7 +48,7 @@ UI Button (_on_run_cal / _on_run_verify)
 
 ## Verification
 ```powershell
-python -B -m py_compile version.py build/sync_version.py main.py ui/app.py calibration/engine.py calibration/file_io.py drivers/scu_3499a.py drivers/dmm.py drivers/lcr_e4980a.py reporting/excel_report.py build_exe.py tests/test_simulation.py
+python -B -m py_compile version.py build/sync_version.py main.py ui/app.py calibration/engine.py calibration/file_io.py drivers/scu_3499a.py drivers/dmm.py drivers/lcr_e4980a.py reporting/excel_report.py tests/test_simulation.py
 python build/sync_version.py
 python -B main.py --version
 python -B -m unittest discover -s tests

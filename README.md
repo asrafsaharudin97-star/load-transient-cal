@@ -38,8 +38,8 @@ Also in the top bar: `SIM` / `LIVE` mode toggle, `Pre-Test Check` (with per-inst
 
 ## Build Windows Executable
 
-```bash
-python build_exe.py
+```bat
+build\build_exe.bat
 ```
 
-Creates `dist/LoadTransientCal/LoadTransientCal.exe` (PyInstaller one-folder build) and copies `config.json` plus the `calibration/`, `Reports/` and `Logs/` folders beside it.
+Creates `dist/LoadTransientCal/LoadTransientCal.exe` (PyInstaller one-folder build), copies `config.json` plus the `calibration/`, `Reports/` and `Logs/` folders beside it, and compiles `build/installer.iss` if Inno Setup 6 is installed.

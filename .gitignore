@@ -1,4 +1,8 @@
-/build
+/build/LoadTransientCal/
+/build/pyinstaller_work/
+/build/__pycache__/
+/build/version_info.iss
+/build/file_version_info.txt
 /dist
 /Reports
 __pycache__/
