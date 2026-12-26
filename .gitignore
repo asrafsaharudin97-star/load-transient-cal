@@ -7,6 +7,7 @@
 /Reports
 __pycache__/
 *.pyc
+*.spec
 Logs/
 calibration/Backup/
 *.txt
