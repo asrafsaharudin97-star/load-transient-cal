@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from version import APP_EXE_NAME
+
 
 def ensure_package(pkg_name: str, import_name: str | None = None) -> None:
     mod_name = import_name or pkg_name
@@ -46,11 +48,11 @@ def ensure_ico(asset_dir: Path) -> Path:
 
 
 def make_zip(dist_dir: Path) -> Path:
-    """Compress the one-folder distribution into dist/LoadTransientCal.zip."""
-    zip_path = dist_dir / "LoadTransientCal.zip"
+    """Compress the one-folder distribution into dist/<APP_EXE_NAME>.zip."""
+    zip_path = dist_dir / f"{APP_EXE_NAME}.zip"
     if zip_path.exists():
         zip_path.unlink()
-    archive = shutil.make_archive(str(dist_dir / "LoadTransientCal"), "zip", dist_dir, "LoadTransientCal")
+    archive = shutil.make_archive(str(dist_dir / APP_EXE_NAME), "zip", dist_dir, APP_EXE_NAME)
     print(f"[build_exe] Packed distribution -> {archive}")
     return Path(archive)
 
@@ -59,13 +61,19 @@ def build() -> None:
     base_dir = Path(__file__).resolve().parent
     asset_dir = base_dir / "asset"
     dist_dir = base_dir / "dist"
-    app_output_dir = dist_dir / "LoadTransientCal"
+    build_dir = base_dir / "build"
+    app_output_dir = dist_dir / APP_EXE_NAME
+
+    print("[build_exe] Synchronizing version metadata...")
+    subprocess.check_call([sys.executable, str(build_dir / "sync_version.py")], cwd=base_dir)
 
     print("[build_exe] Checking build dependencies...")
     ensure_package("Pillow", "PIL")
     ensure_package("pyinstaller", "PyInstaller")
 
     ico_path = ensure_ico(asset_dir)
+    ver_info_path = build_dir / "file_version_info.txt"
+    work_path = build_dir / "pyinstaller_work"
 
     pyinstaller_cmd = [
         sys.executable,
@@ -75,9 +83,12 @@ def build() -> None:
         "--windowed",
         "--noconfirm",
         "--clean",
+        "--workpath",
+        str(work_path),
         "--name",
-        "LoadTransientCal",
+        APP_EXE_NAME,
         f"--icon={ico_path}",
+        f"--version-file={ver_info_path}",
         f"--add-data={asset_dir};asset",
         "--hidden-import",
         "matplotlib.backends.backend_tkagg",
@@ -85,6 +96,8 @@ def build() -> None:
         "openpyxl",
         "--hidden-import",
         "pyvisa",
+        "--hidden-import",
+        "_build_meta",
         str(base_dir / "main.py"),
     ]
 
@@ -92,14 +105,14 @@ def build() -> None:
     print(" ".join(pyinstaller_cmd))
     subprocess.check_call(pyinstaller_cmd, cwd=base_dir)
 
-    # Copy config.json to dist/LoadTransientCal/config.json
+    # Copy config.json to dist/<APP_EXE_NAME>/config.json
     src_config = base_dir / "config.json"
     if src_config.exists():
         dest_config = app_output_dir / "config.json"
         print(f"[build_exe] Copying config.json -> {dest_config}")
         shutil.copy2(src_config, dest_config)
 
-    # Ensure calibration/, Reports/, and Logs/ folders exist cleanly in dist/LoadTransientCal/
+    # Ensure calibration/, Reports/, and Logs/ folders exist cleanly in dist/<APP_EXE_NAME>/
     for folder in ("calibration", "Reports", "Logs"):
         folder_path = app_output_dir / folder
         folder_path.mkdir(parents=True, exist_ok=True)
@@ -113,7 +126,7 @@ def build() -> None:
             shutil.copy2(txt_file, dest_cal / txt_file.name)
             print(f"[build_exe] Copied reference {txt_file.name} to {dest_cal}")
 
-    exe_file = app_output_dir / "LoadTransientCal.exe"
+    exe_file = app_output_dir / f"{APP_EXE_NAME}.exe"
     if exe_file.exists():
         print(f"[build_exe] SUCCESS: Build completed successfully at {exe_file}")
     else:

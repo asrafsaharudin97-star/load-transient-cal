@@ -11,6 +11,7 @@ from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from calibration.engine import evaluate_cl_sweep, evaluate_resistor_sweep, evaluate_zener_sweep
+from version import APP_NAME, APP_VERSION, get_version_string
 
 _HEADER_FILL = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
 _HEADER_FONT = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
@@ -71,9 +72,10 @@ def generate_excel_report(
     ws_sum = wb.active
     ws_sum.title = "Summary"
 
-    ws_sum["A1"] = "Load Change Transient Station — Calibration Report (v6)"
+    ws_sum["A1"] = f"{APP_NAME} — Calibration Report (v{APP_VERSION})"
     ws_sum["A1"].font = _TITLE_FONT
     meta = [
+        ("Software Version", get_version_string()),
         ("Generated At", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         ("Operator / Jig ID", f"{config.get('operator_name', '-')}  |  {config.get('jig_id', '-')}"),
         ("Execution Mode", "SIMULATE" if config.get("simulate", False) else "LIVE BENCH"),

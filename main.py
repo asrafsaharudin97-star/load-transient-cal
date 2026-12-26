@@ -3,10 +3,16 @@
 import atexit
 import sys
 from pathlib import Path
-from ui.app import LoadTransientCalApp
+from version import get_version_string
 
 
 def main() -> None:
+    if any(arg in ("--version", "-V") for arg in sys.argv[1:]):
+        print(get_version_string())
+        return
+
+    from ui.app import LoadTransientCalApp
+
     if getattr(sys, "frozen", False):
         base_dir = Path(sys.executable).resolve().parent
     else:

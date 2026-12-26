@@ -51,6 +51,15 @@ from drivers.dmm import DMMDriver
 from drivers.lcr_e4980a import LCRE4980A
 from drivers.scu_3499a import SCU3499A
 from reporting.excel_report import generate_excel_report
+from version import (
+    APP_NAME,
+    APP_PUBLISHER,
+    APP_VERSION,
+    BUILD_DATE,
+    get_version_string,
+    get_window_title,
+    resolve_frozen_path,
+)
 
 _logger = logging.getLogger(__name__)
 MAX_LOG_LINES = 2000
@@ -183,7 +192,7 @@ class LoadTransientCalApp(tk.Tk):
         self._about_logo_img: Optional[ImageTk.PhotoImage] = None
         self._setup_window_icon()
 
-        self.title("Load Transient Cal (V1.0)")
+        self.title(get_window_title())
         self.geometry("1080x720")
         self.minsize(940, 620)
         try:
@@ -251,19 +260,24 @@ class LoadTransientCalApp(tk.Tk):
         self._render_empty_verify_chart()
         self._sync_sim_timer_state()
         mode_lbl = "SIMULATE" if self.cfg.get("simulate", False) else "LIVE BENCH"
-        self._append_log(f"Load Transient Cal V1.0 initialized in {mode_lbl} mode.")
+        self._append_log(f"{get_version_string()} initialized in {mode_lbl} mode.")
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._schedule_ui_poll()
 
     def _find_logo_path(self) -> Optional[Path]:
-        asset_dir = self.resource_dir / "asset"
-        if not asset_dir.exists():
-            asset_dir = self.base_dir / "asset"
-        for ext in (".ico", ".png", ".jpg", ".jpeg"):
-            candidates = list(asset_dir.glob(f"*{ext}"))
-            if candidates:
-                return candidates[0]
+        candidates: List[Path] = [self.base_dir / "asset"]
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "asset")
+        candidates.append(Path(__file__).resolve().parents[1] / "asset")
+        for asset_dir in candidates:
+            if not asset_dir.exists():
+                continue
+            for ext in (".ico", ".png", ".jpg", ".jpeg"):
+                matches = list(asset_dir.glob(f"*{ext}"))
+                if matches:
+                    return matches[0]
         return None
 
     def _enable_dark_titlebar(self) -> None:
@@ -311,15 +325,16 @@ class LoadTransientCalApp(tk.Tk):
 
     def _load_config(self) -> dict:
         default_cfg = {"simulate": False}
+        load_path = resolve_frozen_path("config.json", self.base_dir)
         try:
-            if not self.config_path.exists():
+            if not load_path.exists():
                 return default_cfg
-            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            data = json.loads(load_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise json.JSONDecodeError("config root must be a JSON object", "", 0)
             return data
         except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            _logger.warning("Failed to load config %s (%s); falling back to defaults.", self.config_path, exc)
+            _logger.warning("Failed to load config %s (%s); falling back to defaults.", load_path, exc)
             return default_cfg
 
     def _close_drivers(self) -> None:
@@ -2347,12 +2362,12 @@ class LoadTransientCalApp(tk.Tk):
             except Exception:
                 pass
 
-        tk.Label(hdr, text="About Load Transient Cal", bg=BG_CARD, fg="#ffffff", font=("Segoe UI", 12, "bold")).pack(side="left")
+        tk.Label(hdr, text=f"About {APP_NAME}", bg=BG_CARD, fg="#ffffff", font=("Segoe UI", 12, "bold")).pack(side="left")
 
         for label, value in [
-            ("Developer", "Muhammad Asraf"),
-            ("Version", "V1.0"),
-            ("Version Date", "Dec 2026"),
+            ("Developer", APP_PUBLISHER),
+            ("Version", f"v{APP_VERSION}"),
+            ("Build Date", BUILD_DATE),
         ]:
             row = tk.Frame(card, bg=BG_CARD, pady=4)
             row.pack(fill="x")
